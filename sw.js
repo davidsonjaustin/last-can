@@ -2,7 +2,7 @@
 // Online: always fetch the latest files (network first), refreshing the offline copy.
 // Offline or very slow network: serve the saved copy, so the app still opens with no signal.
 // New versions install and take over by themselves; the app reloads when it's safe.
-const VERSION = 'lastcan-v5';
+const VERSION = 'lastcan-v6';
 const FILES = [
   './',
   './index.html',

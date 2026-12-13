@@ -108,6 +108,8 @@ function sanitize(s) {
   set.strengths = Array.isArray(set.strengths) ? set.strengths.map(Number).filter((x) => x > 0 && x <= 50) : [];
   if (!set.strengths.length) set.strengths = [3, 6];
   set.rollover = clamp(Number(set.rollover) || 0, 0, 6);
+  const us = set.usual;
+  set.usual = isObj(us) && us.n > 0 ? { n: Number(us.n), pm: Math.max(0, Number(us.pm) || 0), mg: Number(us.mg) > 0 ? Number(us.mg) : Math.max(...set.strengths) } : null;
   out.logs = (Array.isArray(s.logs) ? s.logs : []).filter((l) => isObj(l) && l.t > 0 && l.mg > 0)
     .map((l) => ({ ...l, id: l.id || uid(), o: Number.isFinite(l.o) ? l.o : tzo(l.t) }));
   out.cravings = (Array.isArray(s.cravings) ? s.cravings : []).filter((c) => isObj(c) && c.start > 0);
@@ -899,6 +901,7 @@ function banners(m) {
     const marks = [1, 2, 3, 7, 14, 21, 30, 45, 60, 90, 120, 150, 180, 365];
     if (q && marks.includes(q.run) && (m.logs.length === 0)) out.push({ id: 'ms' + q.run, cls: 'good', ico: '🏆', html: `<b>${q.run} day${q.run === 1 ? '' : 's'} pouch-free.</b> ${q.run >= 30 ? 'That\'s a real habit change.' : q.run >= 7 ? 'The worst of withdrawal is usually behind you now.' : 'The first days are the hardest. You\'re doing it.'}` });
   }
+  if (m.ph === 'baseline' && !S.settings.usual) out.push({ id: 'usual', ico: '✍️', html: 'About how many do you have on a normal day, give or take? Add your estimate and the app will compare it with what you actually log.', act: '<button class="btn sm" data-a="go" data-tab="more">Add it in Settings</button>' });
   // Yesterday has nothing logged and no check-in: forgot, or genuinely pouch-free?
   const y = addDays(t, -1);
   const fl = firstLogKey();
@@ -960,9 +963,15 @@ function viewToday() {
   } else {
     const b = computeBaseline();
     const typ = b.byType[info.type];
-    const ref = typ && typ.n >= 2 ? typ.mg : b.mgAll;
+    // Until there are 2+ logged days, measure against what you said a normal day looks like.
+    const u = S.settings.usual;
+    const fromLogs = typ && typ.n >= 2 ? typ.mg : (b.days >= 2 ? b.mgAll : null);
+    const ref = fromLogs ?? (u ? u.n * u.mg : null);
+    const refLabel = fromLogs != null
+      ? `Your usual ${dt.label.toLowerCase()}: ~${round1(fromLogs)} mg`
+      : u ? `Your estimate: ~${u.n}${u.pm ? ` ± ${u.pm}` : ''} a day (~${Math.round(u.n * u.mg)} mg)` : '';
     hero = `<div class="ringwrap">${ring(ref ? m.used / ref : 0, C_SERIES)}<div class="ringcenter"><div class="big num">${round1(m.used)}</div><div class="sub">mg today · ${m.logs.length} pouch${m.logs.length === 1 ? '' : 'es'}</div></div></div>`;
-    next = `<div class="next">${m.last ? `Last one <b class="num">${fmtDur(m.now - m.last)}</b> ago` : 'Nothing logged yet today'}${ref ? `<br><span class="small">Your usual ${dt.label.toLowerCase()}: ~${round1(ref)} mg</span>` : ''}</div>`;
+    next = `<div class="next">${m.last ? `Last one <b class="num">${fmtDur(m.now - m.last)}</b> ago` : 'Nothing logged yet today'}${refLabel ? `<br><span class="small">${refLabel}</span>` : ''}</div>`;
   }
   // Live pace: what today's rate so far adds up to by bedtime.
   const pc = paceInfo(m);
@@ -1220,7 +1229,7 @@ function viewInsights() {
 function newDraft() {
   const t = todayKey();
   const b = computeBaseline(S.plan && S.plan.start < t ? S.plan.start : t);
-  return { startOpt: 'tomorrow', method: 'stepdown', weeks: 2, quitDate: addDays(t, 15), manualMg: b.days >= 3 ? null : '', baseline: b };
+  return { startOpt: 'tomorrow', method: 'stepdown', weeks: 2, quitDate: addDays(t, 15), manualMg: b.days >= 3 ? null : (S.settings.usual ? String(Math.round(S.settings.usual.n * S.settings.usual.mg)) : ''), baseline: b };
 }
 function draftPlan(d) {
   const t = todayKey();
@@ -1242,7 +1251,7 @@ function viewPlan() {
     top = draft ? planBuilder() : `
       <div class="card">
         <h2>Where you are</h2>
-        <p>${b.days ? `<b>${b.days}</b> day${b.days === 1 ? '' : 's'} of baseline logged. Average <b>${round1(b.mgAll)} mg</b> / ${round1(b.pouchesAll)} pouches a day${b.days >= 4 ? `; a typical day runs <b>${Math.round(b.lo)}–${Math.round(b.hi)} mg</b>` : ''}.` : 'No baseline data yet. Log normally for a week first.'}${b.skipped ? ` <span class="small muted">(${b.skipped} unlogged day${b.skipped === 1 ? '' : 's'} left out.)</span>` : ''}</p>
+        <p>${b.days ? `<b>${b.days}</b> day${b.days === 1 ? '' : 's'} of baseline logged. Average <b>${round1(b.mgAll)} mg</b> / ${round1(b.pouchesAll)} pouches a day${b.days >= 4 ? `; a typical day runs <b>${Math.round(b.lo)}–${Math.round(b.hi)} mg</b>` : ''}.` : 'No baseline data yet. Log normally for a week first.'}${usualVsLogs(b)}${b.skipped ? ` <span class="small muted">(${b.skipped} unlogged day${b.skipped === 1 ? '' : 's'} left out.)</span>` : ''}</p>
         ${b.days ? `<div class="stats mt">${Object.keys(DAY_TYPES).map((ty) => { const x = b.byType[ty]; return `<div class="stat"><div class="v">${x && x.n ? round1(x.mg) : '-'}</div><div class="l">${DAY_TYPES[ty].label} mg (${x ? x.n : 0}d)${x && x.n >= 3 ? `<br>${Math.round(x.lo)}–${Math.round(x.hi)}` : ''}</div></div>`; }).join('')}</div>
         ${tagEffects(b)}
         <p class="tiny faint mt">Your use swings day to day, and that's normal. Each kind of day gets its own budget, your usual week (game night included) is built into the plan, and a weekly flex covers rough days.</p>` : ''}
@@ -1295,6 +1304,17 @@ function planPreview(p) {
     <li><span class="grow"><b>${shortDate(p.quitDate)}</b></span><span style="width:128px"><b>Quit day: 0</b></span></li>
   </ul></details>`;
 }
+// Your estimate from setup next to what your logs actually show.
+function usualVsLogs(b) {
+  const u = S.settings.usual;
+  if (!u) return '';
+  const est = `~${u.n}${u.pm ? ` ± ${u.pm}` : ''} pouches (~${Math.round(u.n * u.mg)} mg)`;
+  if (b.days < 3) return ` <span class="small muted">You estimated ${est} a day.</span>`;
+  const diff = b.pouchesAll - u.n;
+  const verdict = Math.abs(diff) <= Math.max(1, u.pm) ? 'right in your range' : diff > 0 ? `${round1(diff)} more a day than you thought` : `${round1(-diff)} fewer a day than you thought`;
+  return ` <span class="small muted">You estimated ${est}; your logs say ${round1(b.pouchesAll)}: ${verdict}.</span>`;
+}
+
 // "What moves your use": how much each activity changed your days, from your own logs.
 function tagEffects(b) {
   const learned = learnTagMult(b, baseFromBaseline(b));
@@ -1396,6 +1416,10 @@ function viewMore() {
         <label class="field"><span>Pouches per can</span><input type="number" inputmode="numeric" id="s-ppc" value="${s.pouchesPerCan}"></label>
       </div>
       <label class="field"><span>Strengths you use (mg, comma-separated; first two get big buttons)</span><input type="text" id="s-str" value="${esc(s.strengths.join(', '))}"></label>
+      <div class="grid2">
+        <label class="field"><span>Normal day: about how many</span><input type="number" inputmode="numeric" min="0" max="80" id="s-usual-n" value="${s.usual ? s.usual.n : ''}" placeholder="e.g. 10"></label>
+        <label class="field"><span>Give or take</span><input type="number" inputmode="numeric" min="0" max="40" id="s-usual-pm" value="${s.usual ? s.usual.pm : ''}" placeholder="e.g. 3"></label>
+      </div>
       <label class="field"><span>Away / traveling until (days without a check-in count as Travel, not workdays)</span><input type="date" id="s-away" value="${esc(s.awayUntil || '')}"></label>
       <h3>Your usual week</h3>
       ${weekEditor()}
@@ -1483,12 +1507,16 @@ function viewOnboarding() {
       <p class="small muted">All optional. You can change these anytime in More.</p>
       <label class="field"><span>Price per can ($), for money stats</span><input type="number" inputmode="decimal" step="0.01" id="o-price" placeholder="e.g. 6.49"></label>
       <label class="field"><span>Pouches per can</span><input type="number" inputmode="numeric" id="o-ppc" value="${s.pouchesPerCan}"></label>
+      <h3>On a normal day</h3>
+      <p class="small muted">Your best guess. Your logs will show the real number, and the app compares the two.</p>
+      <div class="grid2">
+        <label class="field"><span>About how many</span><input type="number" inputmode="numeric" min="0" max="80" id="o-usual-n" placeholder="e.g. 10"></label>
+        <label class="field"><span>Give or take</span><input type="number" inputmode="numeric" min="0" max="40" id="o-usual-pm" placeholder="e.g. 3"></label>
+      </div>
+      <label class="field"><span>Mostly</span><select id="o-today-mg">${[...new Set(s.strengths)].sort((a, b) => b - a).map((x) => `<option value="${x}">${x} mg</option>`).join('')}</select></label>
       <h3>So far today</h3>
       <p class="small muted">How many have you had since you woke up? A rough count is fine. It becomes day one of your baseline and gives you a live pace.</p>
-      <div class="grid2">
-        <label class="field"><span>Pouches today</span><input type="number" inputmode="numeric" min="0" max="60" id="o-today-n" placeholder="e.g. 4"></label>
-        <label class="field"><span>Mostly</span><select id="o-today-mg">${[...new Set(s.strengths)].sort((a, b) => b - a).map((x) => `<option value="${x}">${x} mg</option>`).join('')}</select></label>
-      </div>
+      <label class="field"><span>Pouches today</span><input type="number" inputmode="numeric" min="0" max="60" id="o-today-n" placeholder="e.g. 4"></label>
       <h3>Your usual week</h3>
       <p class="small muted">Rough is fine. Tap a day to set when you're usually up, when you go to bed, and what's usually on. Every morning you can still say "today's different."</p>
       ${weekEditor()}
@@ -1573,6 +1601,8 @@ function doctorSummary() {
   lines.push(`Tracking since ${shortDate(first)} (${span} days, ${S.logs.length} pouches logged)`);
   const b = computeBaseline(S.plan ? S.plan.start : addDays(t, 1));
   lines.push('');
+  const u = S.settings.usual;
+  if (u) lines.push(`Self-reported usual: ~${u.n}${u.pm ? ` ± ${u.pm}` : ''} pouches/day, mostly ${u.mg} mg`);
   lines.push('BASELINE (before any taper)');
   lines.push(`  Average: ${round1(b.mgAll)} mg/day, ${round1(b.pouchesAll)} pouches/day over ${b.days} days`);
   for (const ty of Object.keys(DAY_TYPES)) if (b.byType[ty] && b.byType[ty].n) lines.push(`  ${DAY_TYPES[ty].label}: ${round1(b.byType[ty].mg)} mg/day (${b.byType[ty].n} days)`);
@@ -1688,6 +1718,8 @@ const actions = {
     const ppc = parseInt(val('s-ppc'), 10);
     s.pouchesPerCan = ppc > 0 ? ppc : 15;
     s.strengths = parseStrengths(val('s-str'));
+    const un = parseFloat(val('s-usual-n'));
+    s.usual = un > 0 ? { n: un, pm: Math.max(0, parseFloat(val('s-usual-pm')) || 0), mg: (s.usual && s.usual.mg) || Math.max(...s.strengths) } : null;
     if (weekDraft) s.week = weekDraft.map((w) => ({ ...w, tags: [...w.tags] }));
     s.rollover = Number(val('s-roll'));
     const away = val('s-away');
@@ -1757,6 +1789,8 @@ const actions = {
     S.meta.ciPrompted = todayKey(); // just set up; tomorrow's the first morning check-in
     // "So far today": spread the count evenly between this morning's usual wake time
     // and now, marked as estimates, so today counts as baseline day one.
+    const un = parseFloat(val('o-usual-n'));
+    if (un > 0) s.usual = { n: un, pm: Math.max(0, parseFloat(val('o-usual-pm')) || 0), mg: parseFloat(val('o-today-mg')) || Math.max(...s.strengths) };
     const n = clamp(parseInt(val('o-today-n'), 10) || 0, 0, 60);
     if (n > 0) {
       const mg = parseFloat(val('o-today-mg')) || Math.max(...s.strengths);
