@@ -1,6 +1,8 @@
-// Last Can service worker: precache everything, serve cache-first, work fully offline.
-// Bump VERSION on every deploy so phones pick up the new files.
-const VERSION = 'lastcan-v4';
+// Last Can service worker.
+// Online: always fetch the latest files (network first), refreshing the offline copy.
+// Offline or very slow network: serve the saved copy, so the app still opens with no signal.
+// New versions install and take over by themselves; the app reloads when it's safe.
+const VERSION = 'lastcan-v5';
 const FILES = [
   './',
   './index.html',
@@ -13,10 +15,14 @@ const FILES = [
   './icons/icon-512.png',
   './icons/icon-maskable-512.png'
 ];
+const NETWORK_TIMEOUT_MS = 3500;
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(FILES.map((u) => new Request(u, { cache: 'reload' })))));
-  // Don't skipWaiting automatically: the app shows an "update ready" banner and asks.
+  event.waitUntil(
+    caches.open(VERSION)
+      .then((cache) => cache.addAll(FILES.map((u) => new Request(u, { cache: 'reload' }))))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('message', (event) => {
@@ -31,24 +37,34 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function fromCache(req) {
+  return caches.match(req, { ignoreSearch: true }).then((hit) => {
+    if (hit) return hit;
+    if (req.mode === 'navigate') return caches.match('./index.html');
+    return Response.error();
+  });
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  event.respondWith(
-    caches.match(req, { ignoreSearch: true }).then((hit) => {
-      if (hit) return hit;
-      return fetch(req).then((res) => {
-        if (res.ok && res.type === 'basic') {
-          const copy = res.clone();
-          caches.open(VERSION).then((cache) => cache.put(req, copy));
-        }
-        return res;
-      }).catch(() => {
-        if (req.mode === 'navigate') return caches.match('./index.html');
-        return Response.error();
-      });
-    })
-  );
+  event.respondWith(new Promise((resolve) => {
+    let done = false;
+    const finish = (res) => { if (!done) { done = true; resolve(res); } };
+    // Spotty connection: don't make the user wait. Fall back to the saved copy.
+    const timer = setTimeout(() => fromCache(req).then((hit) => { if (hit && hit.ok) finish(hit); }), NETWORK_TIMEOUT_MS);
+    fetch(req, { cache: 'no-cache' }).then((res) => {
+      clearTimeout(timer);
+      if (res.ok && res.type === 'basic') {
+        const copy = res.clone();
+        caches.open(VERSION).then((cache) => cache.put(req, copy));
+      }
+      finish(res);
+    }).catch(() => {
+      clearTimeout(timer);
+      fromCache(req).then(finish);
+    });
+  }));
 });

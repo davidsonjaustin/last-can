@@ -1840,6 +1840,7 @@ let applyingUpdate = false;
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').then((reg) => {
     swReg = reg;
+    reg.update().catch(() => {}); // check for a newer version on every launch
     if (reg.waiting && navigator.serviceWorker.controller) { waitingSW = reg; render(); }
     reg.addEventListener('updatefound', () => {
       const nw = reg.installing;
@@ -1849,7 +1850,14 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       });
     });
   }).catch((e) => console.warn('SW registration failed', e));
-  navigator.serviceWorker.addEventListener('controllerchange', () => { if (applyingUpdate) location.reload(); });
+  // A new version took over. Reload right away if nothing would be lost (still onboarding,
+  // or nothing open/half-typed); otherwise offer it in a banner.
+  let hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) { hadController = true; return; } // first install, not an update
+    if (applyingUpdate || !S || !S.settings.onboarded || (!sheetOpen && !typing())) { location.reload(); return; }
+    waitingSW = swReg; render();
+  });
 }
 
 // First time the app is opened each new day: open the morning check-in by itself.
