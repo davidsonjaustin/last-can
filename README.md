@@ -1,5 +1,7 @@
 # Last Can
 
+## ▶ [Open the app: davidsonjaustin.github.io/last-can](https://davidsonjaustin.github.io/last-can/)
+
 A private, offline tracker for tapering off nicotine pouches and quitting for good. It runs as a home-screen web app on iPhone: no App Store, no accounts and no tracking. All data stays on the device.
 
 ## Install on iPhone
