@@ -1754,6 +1754,7 @@ const actions = {
     s.why = val('o-why').trim();
     s.onboarded = true;
     S.meta.created = Date.now();
+    S.meta.ciPrompted = todayKey(); // just set up; tomorrow's the first morning check-in
     // "So far today": spread the count evenly between this morning's usual wake time
     // and now, marked as estimates, so today counts as baseline day one.
     const n = clamp(parseInt(val('o-today-n'), 10) || 0, 0, 60);
@@ -1830,6 +1831,7 @@ document.addEventListener('visibilitychange', () => {
   if (newDay) { lastDay = todayKey(); if (!sheetOpen && !typing()) tab = 'today'; }
   // Never wipe something half-typed or an open sheet just because you switched apps.
   if (!sheetOpen && !typing() && (tab === 'today' || newDay)) render();
+  autoCheckin();
 });
 
 // ---------- service worker ----------
@@ -1850,9 +1852,23 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (applyingUpdate) location.reload(); });
 }
 
+// First time the app is opened each new day: open the morning check-in by itself.
+// Once per day; dismissing it leaves the banner so it can be done later.
+function autoCheckin() {
+  if (!S.settings.onboarded || sheetOpen || typing()) return;
+  const k = todayKey();
+  if (dayInfo(k).checked || S.meta.ciPrompted === k) return;
+  S.meta.ciPrompted = k;
+  save();
+  tab = 'today';
+  render();
+  checkinSheet(k);
+}
+
 S = load();
 lastDay = todayKey();
 render();
+autoCheckin();
 // Expose for debugging/testing in the browser console only.
 window.__lastcan = { get state() { return S; }, todayModel, budgetFor, computeBaseline, phase, dayKey };
 })();
