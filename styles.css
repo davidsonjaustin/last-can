@@ -249,3 +249,6 @@ hr.sep { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
 .kbd { font-family: ui-monospace, Menlo, monospace; font-size: 13px; background: var(--card2); padding: 2px 6px; border-radius: 6px; }
 .steps { padding-left: 20px; margin: 6px 0; }
 .steps li { margin: 6px 0; }
+
+[hidden] { display: none !important; }
+

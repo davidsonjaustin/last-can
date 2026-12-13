@@ -1,6 +1,6 @@
 // Last Can service worker: precache everything, serve cache-first, work fully offline.
 // Bump VERSION on every deploy so phones pick up the new files.
-const VERSION = 'lastcan-v1';
+const VERSION = 'lastcan-v2';
 const FILES = [
   './',
   './index.html',
@@ -15,7 +15,7 @@ const FILES = [
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(FILES)));
+  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(FILES.map((u) => new Request(u, { cache: 'reload' })))));
   // Don't skipWaiting automatically: the app shows an "update ready" banner and asks.
 });
 

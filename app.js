@@ -60,25 +60,61 @@ function defaultState() {
   };
 }
 
-function load() {
+const isObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
+const isHM = (x) => typeof x === 'string' && /^\d{1,2}:\d{2}$/.test(x);
+const isKey = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
+// Coerce anything loaded (including a restored backup) into a shape the app can't crash on.
+function sanitize(s) {
   const d = defaultState();
+  if (!isObj(s)) return d;
+  const st = isObj(s.settings) ? s.settings : {};
+  const out = {
+    ...d, ...s,
+    settings: { ...d.settings, ...st,
+      wake: { ...d.settings.wake, ...(isObj(st.wake) ? st.wake : {}) },
+      sleep: { ...d.settings.sleep, ...(isObj(st.sleep) ? st.sleep : {}) } },
+    meta: { ...d.meta, ...(isObj(s.meta) ? s.meta : {}) }
+  };
+  const set = out.settings;
+  for (const b of ['work', 'off']) {
+    if (!isHM(set.wake[b])) set.wake[b] = d.settings.wake[b];
+    if (!isHM(set.sleep[b])) set.sleep[b] = d.settings.sleep[b];
+  }
+  set.strengths = Array.isArray(set.strengths) ? set.strengths.map(Number).filter((x) => x > 0 && x <= 50) : [];
+  if (!set.strengths.length) set.strengths = [3, 6];
+  if (!Array.isArray(set.workDays)) set.workDays = d.settings.workDays;
+  set.rollover = clamp(Number(set.rollover) || 0, 0, 6);
+  out.logs = (Array.isArray(s.logs) ? s.logs : []).filter((l) => isObj(l) && l.t > 0 && l.mg > 0)
+    .map((l) => ({ ...l, id: l.id || uid(), o: Number.isFinite(l.o) ? l.o : tzo(l.t) }));
+  out.cravings = (Array.isArray(s.cravings) ? s.cravings : []).filter((c) => isObj(c) && c.start > 0);
+  out.ifthen = (Array.isArray(s.ifthen) ? s.ifthen : []).filter((p) => isObj(p) && p.trigger && p.action);
+  out.days = {};
+  if (isObj(s.days)) for (const [k, v] of Object.entries(s.days)) {
+    if (!isKey(k) || !isObj(v)) continue;
+    out.days[k] = { ...v, type: DAY_TYPES[v.type] ? v.type : undefined, wake: isHM(v.wake) ? v.wake : undefined, sleep: isHM(v.sleep) ? v.sleep : undefined };
+  }
+  const p = s.plan;
+  out.plan = isObj(p) && isKey(p.start) && isKey(p.quitDate) && isObj(p.base) ? p : null;
+  if (!isObj(out.meta.dismissed)) out.meta.dismissed = {};
+  if (!isObj(out.meta.readiness)) out.meta.readiness = {};
+  out.notes = typeof s.notes === 'string' ? s.notes : '';
+  return out;
+}
+function load() {
+  const raw = localStorage.getItem(KEY);
+  if (!raw) return defaultState();
   try {
-    const raw = localStorage.getItem(KEY);
-    if (!raw) return d;
-    const s = JSON.parse(raw);
-    return {
-      ...d, ...s,
-      settings: { ...d.settings, ...(s.settings || {}),
-        wake: { ...d.settings.wake, ...((s.settings || {}).wake || {}) },
-        sleep: { ...d.settings.sleep, ...((s.settings || {}).sleep || {}) } },
-      meta: { ...d.meta, ...(s.meta || {}) }
-    };
+    return sanitize(JSON.parse(raw));
   } catch (e) {
+    // Never overwrite data we couldn't read: park it so it can be recovered.
     console.error('Load failed', e);
-    return d;
+    try { localStorage.setItem(KEY + '.corrupt', raw); } catch (e2) { /* full */ }
+    return defaultState();
   }
 }
-let S = load();
+// Keep one copy of the previous data before anything destructive (restore / erase).
+function snapshot() { try { const cur = localStorage.getItem(KEY); if (cur) localStorage.setItem(KEY + '.prev', cur); } catch (e) { /* full */ } }
+let S; // loaded at startup, after every helper below is defined
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); }
   catch (e) { toast('Could not save. Storage may be full.'); }
@@ -89,7 +125,20 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const pad = (n) => String(n).padStart(2, '0');
 const fmtKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const keyToDate = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); };
-const dayKey = (ts) => fmtKey(new Date(ts - S.settings.rollover * 3600e3));
+// Timezone-safe days. Each log stores the UTC offset it was logged in (l.o), so a
+// pouch at 6pm in New York stays a 6pm pouch on that day even after you fly abroad.
+// "Wall" dates hold local clock time in their UTC fields; read them with getUTC*.
+const tzo = (ts) => new Date(ts).getTimezoneOffset();
+const wall = (ts, o = tzo(ts)) => new Date(ts - o * 60000);
+function dayKey(ts, o) {
+  const w = wall(ts, o);
+  // Before the rollover hour (by the clock, so DST can't shift it) = previous day.
+  if (w.getUTCHours() < S.settings.rollover) w.setUTCDate(w.getUTCDate() - 1);
+  return `${w.getUTCFullYear()}-${pad(w.getUTCMonth() + 1)}-${pad(w.getUTCDate())}`;
+}
+const logKey = (l) => dayKey(l.t, l.o);
+const logHour = (l) => wall(l.t, l.o).getUTCHours();
+const fmtLogTime = (l) => wall(l.t, l.o).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' });
 const todayKey = () => dayKey(Date.now());
 const addDays = (k, n) => { const d = keyToDate(k); d.setDate(d.getDate() + n); return fmtKey(d); };
 const diffDays = (a, b) => Math.round((keyToDate(b) - keyToDate(a)) / DAY);
@@ -139,15 +188,20 @@ const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.
 function logsByDay() {
   const m = new Map();
   for (const l of S.logs) {
-    const k = dayKey(l.t);
+    const k = logKey(l);
     if (!m.has(k)) m.set(k, []);
     m.get(k).push(l);
   }
   for (const a of m.values()) a.sort((x, y) => x.t - y.t);
   return m;
 }
-const logsFor = (k) => S.logs.filter((l) => dayKey(l.t) === k).sort((a, b) => a.t - b.t);
-const defaultType = (k) => (S.settings.workDays.includes(keyToDate(k).getDay()) ? 'work' : 'off');
+const logsFor = (k) => S.logs.filter((l) => logKey(l) === k).sort((a, b) => a.t - b.t);
+function defaultType(k) {
+  const s = S.settings;
+  if (s.awayUntil && k <= s.awayUntil && k >= (s.awayFrom || k)) return 'travel';
+  return s.workDays.includes(keyToDate(k).getDay()) ? 'work' : 'off';
+}
+const quantile = (a, q) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const i = (s.length - 1) * q; const lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo); };
 function dayInfo(k) {
   const r = S.days[k] || {};
   const type = r.type || defaultType(k);
@@ -162,14 +216,15 @@ function dayInfo(k) {
 }
 function wakeSleep(k) {
   const info = dayInfo(k);
-  const wake = timeOnDay(k, info.wake);
+  // Up before the rollover hour (early flight): the day starts at rollover, not tomorrow.
+  const wake = toMin(info.wake) < S.settings.rollover * 60 ? dayStartMs(k) : timeOnDay(k, info.wake);
   let sleep = timeOnDay(k, info.sleep);
   if (sleep <= wake) sleep += DAY;
   return { wake, sleep };
 }
 function firstLogKey() {
   if (!S.logs.length) return null;
-  return dayKey(Math.min(...S.logs.map((l) => l.t)));
+  return S.logs.map(logKey).sort()[0];
 }
 function avgPouchMg() {
   const recent = [...S.logs].sort((a, b) => b.t - a.t).slice(0, 40);
@@ -188,13 +243,16 @@ function phase(k = todayKey(), plan = S.plan) {
 // once tracking has started.
 function computeBaseline(endKey = todayKey()) {
   const first = firstLogKey();
-  const res = { days: 0, byType: {}, mgAll: 0, pouchesAll: 0, firstGapMin: null, start: first };
+  const res = { days: 0, skipped: 0, byType: {}, mgAll: 0, pouchesAll: 0, lo: null, hi: null, firstGapMin: null, start: first };
   if (!first || first >= endKey) return res;
   const m = logsByDay();
   const per = { work: [], off: [], travel: [], event: [] };
   const all = [], pouches = [], gaps = [];
   for (let k = first; k < endKey; k = addDays(k, 1)) {
     const ls = m.get(k) || [];
+    // A day with nothing logged and no check-in is probably a day you forgot to log,
+    // not a pouch-free day. Leave it out so it can't drag the baseline down.
+    if (!ls.length && !(S.days[k] && S.days[k].checked)) { res.skipped++; continue; }
     const mg = sum(ls.map((l) => l.mg));
     const t = dayInfo(k).type;
     per[t].push(mg);
@@ -203,8 +261,10 @@ function computeBaseline(endKey = todayKey()) {
     if (ls.length) gaps.push((ls[0].t - wakeSleep(k).wake) / 60000);
   }
   res.days = all.length;
-  for (const t in per) res.byType[t] = { n: per[t].length, mg: avg(per[t]) };
+  for (const t in per) res.byType[t] = { n: per[t].length, mg: avg(per[t]), lo: quantile(per[t], 0.25), hi: quantile(per[t], 0.75) };
   res.mgAll = avg(all);
+  res.lo = quantile(all, 0.25);
+  res.hi = quantile(all, 0.75);
   res.pouchesAll = avg(pouches);
   const g = median(gaps.filter((x) => x > -120));
   res.firstGapMin = g == null ? null : Math.round(g);
@@ -233,25 +293,70 @@ function taperFraction(plan, k) {
 function rawBudget(plan, k, type) {
   return plan.base[type] * taperFraction(plan, k);
 }
+// Awake minutes between two clock times; bedtime after midnight wraps.
+function awakeMin(wake, sleep) {
+  const d = ((toMin(sleep) - toMin(wake)) % 1440 + 1440) % 1440;
+  return d || 960;
+}
+// Longer days carry more cravings. When you've checked in with a later (or earlier)
+// bedtime than usual, scale the budget by waking hours, within ±30%.
+function hoursRatio(k) {
+  const r = S.days[k];
+  if (!r || !r.checked) return 1;
+  const info = dayInfo(k);
+  const base = info.type === 'work' ? 'work' : 'off';
+  const normal = awakeMin(S.settings.wake[base], S.settings.sleep[base]);
+  return clamp(awakeMin(info.wake, info.sleep) / normal, 0.7, 1.3);
+}
+function dayRaw(plan, k) {
+  return rawBudget(plan, k, dayInfo(k).type) * hoursRatio(k);
+}
 // Today's mg budget, or null when there is no cap (baseline), 0 once quit.
 function budgetFor(k, plan = S.plan, typeOverride) {
   const ph = phase(k, plan);
   if (ph === 'baseline') return null;
   if (ph === 'quit') return 0;
-  const type = typeOverride || dayInfo(k).type;
-  let raw = rawBudget(plan, k, type);
-  // Event days borrow: the extra above a normal day is paid back over the next 6 days.
-  if (!typeOverride) {
-    for (let j = 1; j <= 6; j++) {
-      const kj = addDays(k, -j);
-      if (kj < plan.start) break;
-      if (dayInfo(kj).type === 'event') {
-        const extra = rawBudget(plan, kj, 'event') - rawBudget(plan, kj, defaultType(kj));
-        raw -= Math.max(0, extra) / 6;
-      }
-    }
+  if (typeOverride) return Math.max(3, Math.round(rawBudget(plan, k, typeOverride) / 3) * 3);
+  let raw = dayRaw(plan, k);
+  // Big days borrow: whatever an event or long day got above a normal day for that
+  // weekday is paid back over the next 6 days, so the week still goes down.
+  for (let j = 1; j <= 6; j++) {
+    const kj = addDays(k, -j);
+    if (kj < plan.start) break;
+    const extra = dayRaw(plan, kj) - rawBudget(plan, kj, defaultType(kj));
+    if (extra > 0) raw -= extra / 6;
   }
   return Math.max(3, Math.round(raw / 3) * 3);
+}
+// Weekly flex: a small buffer (two of your strongest pouches) for genuinely rough days.
+// Going over a day's budget draws it down. It resets every Monday and never rolls over.
+function weekStartKey(k) { const dow = (keyToDate(k).getDay() + 6) % 7; return addDays(k, -dow); }
+function flexInfo(k = todayKey()) {
+  if (phase(k) !== 'taper') return null;
+  const total = 2 * Math.max(...S.settings.strengths);
+  const m = logsByDay();
+  let over = 0;
+  for (let j = weekStartKey(k); j <= k; j = addDays(j, 1)) {
+    if (phase(j) !== 'taper') continue;
+    const used = sum((m.get(j) || []).map((l) => l.mg));
+    over += Math.max(0, used - budgetFor(j));
+  }
+  return { total, used: Math.min(over, total), left: Math.max(0, total - over), beyond: Math.max(0, over - total) };
+}
+// What usually gets you at this hour, from the last 30 days of tagged logs.
+function nowSuggestion() {
+  const h = new Date().getHours();
+  const from = Date.now() - 30 * DAY;
+  const counts = {};
+  for (const l of S.logs) {
+    if (l.t < from || !l.trigger) continue;
+    const dh = Math.abs(logHour(l) - h);
+    if (Math.min(dh, 24 - dh) <= 1) counts[l.trigger] = (counts[l.trigger] || 0) + 1;
+  }
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  if (!top) return null;
+  const plan = S.ifthen.find((p) => p.trigger === top[0]);
+  return { trigger: top[0], action: plan ? plan.action : ACTION_IDEAS[top[0]], mine: !!plan };
 }
 function firstDelayMin(k, plan = S.plan) {
   if (phase(k, plan) !== 'taper') return 0;
@@ -296,7 +401,8 @@ function quitStats() {
   const t = todayKey();
   const m = logsByDay();
   let total = 0, run = 0, runBroken = false;
-  for (let k = t; k >= p.quitDate; k = addDays(k, -1)) {
+  // Count finished days only: quit-day morning is day 0, not day 1.
+  for (let k = addDays(t, -1); k >= p.quitDate; k = addDays(k, -1)) {
     const has = (m.get(k) || []).length > 0;
     if (!has) total++;
     if (!runBroken) { if (has) runBroken = true; else run++; }
@@ -360,7 +466,7 @@ function confirmSheet(title, body, okLabel, onOk, danger = true) {
 // ---------- logging ----------
 function logPouch(mg, t = Date.now(), opts = {}) {
   const k = dayKey(t);
-  const entry = { id: uid(), t, mg: Number(mg) };
+  const entry = { id: uid(), t, o: tzo(t), mg: Number(mg) };
   const ph = phase(k);
   if (ph === 'taper' && !opts.backdated && k === todayKey()) {
     const m = todayModel();
@@ -416,8 +522,14 @@ function lapseSheet(entry) {
     <label class="field"><span>If-then plan for next time (optional)</span>
       <input type="text" id="lapse-plan" placeholder="If that happens again, I will…"></label>
     <div class="card tight small">Want backup? <a href="tel:18007848669">Call 1-800-QUIT-NOW</a> (free coaching) or <a href="sms:88709&body=EXPROGRAM">text EXPROGRAM to 88709</a>.</div>
-    <button class="btn primary block mt" data-x="done">Back on track</button>`);
+    <button class="btn primary block mt" data-x="done">Back on track</button>
+    <button class="btn ghost block" data-x="oops">That was a mis-tap. Remove it.</button>`);
   let trig = entry.trigger;
+  $('[data-x=oops]', el).onclick = () => {
+    S.logs = S.logs.filter((x) => x.id !== entry.id);
+    save(); closeSheet();
+    toast('Removed. Still pouch-free.');
+  };
   el.querySelectorAll('[data-trig]').forEach((b) => b.onclick = () => {
     trig = b.dataset.trig;
     el.querySelectorAll('[data-trig]').forEach((x) => x.classList.toggle('on', x === b));
@@ -433,13 +545,13 @@ function lapseSheet(entry) {
   };
 }
 
-function customLogSheet() {
+function customLogSheet(defaultT = Date.now()) {
   const strengths = [...new Set(S.settings.strengths)].sort((a, b) => a - b);
   const el = openSheet(`<h2>Log a pouch</h2>
     <h3>Strength</h3>
     <div class="chips" id="cl-str">${strengths.map((s, i) => `<button class="chip ${i === strengths.length - 1 ? 'on' : ''}" data-mg="${s}">${s} mg</button>`).join('')}</div>
     <label class="field"><span>Or another strength (mg)</span><input type="number" inputmode="decimal" min="0.5" max="50" step="0.5" id="cl-mg" placeholder="e.g. 4"></label>
-    <label class="field"><span>When</span><input type="datetime-local" id="cl-t" value="${toLocalInput(Date.now())}"></label>
+    <label class="field"><span>When</span><input type="datetime-local" id="cl-t" value="${toLocalInput(defaultT)}"></label>
     <button class="btn primary block mt" data-x="log">Log it</button>`);
   let mg = strengths[strengths.length - 1];
   el.querySelectorAll('[data-mg]').forEach((b) => b.onclick = () => {
@@ -483,6 +595,8 @@ function editLogSheet(id) {
     const mg = parseFloat($('#el-mg', el).value);
     const t = new Date($('#el-t', el).value).getTime();
     if (!(mg > 0) || !(t > 0)) { toast('Check the strength and time'); return; }
+    if (t > Date.now() + 60000) { toast("Can't set a time in the future"); return; }
+    if (t !== l.t) l.o = tzo(t);
     l.mg = mg; l.t = t; l.trigger = trig;
     save(); closeSheet();
   };
@@ -539,7 +653,11 @@ function checkinSheet(k = todayKey()) {
     body.querySelectorAll('[data-mood]').forEach((b) => b.onclick = () => { mood = mood === b.dataset.mood ? undefined : b.dataset.mood; draw(); });
     body.querySelectorAll('[data-wd]').forEach((b) => b.onclick = () => { wd = wd === b.dataset.wd ? undefined : b.dataset.wd; draw(); });
     $('#ci-wake', body).onchange = (e) => { wake = e.target.value || wake; };
-    $('#ci-sleep', body).onchange = (e) => { sleep = e.target.value || sleep; draw(); };
+    $('#ci-sleep', body).onchange = (e) => {
+      // Update in place: redrawing would close the iOS time wheel mid-scroll.
+      sleep = e.target.value || sleep;
+      body.querySelectorAll('[data-late]').forEach((x) => x.classList.toggle('on', x.dataset.late === sleepChoice()));
+    };
   }
   draw();
   $('[data-x=save]', el).onclick = () => {
@@ -568,6 +686,8 @@ function cravingSheet() {
         <li><span class="grow">Delay: tell yourself "not for 10 minutes," then decide again.</span><span class="tag common">common advice</span></li>
         <li><span class="grow">Move: a 5–10 min walk, stairs, push-ups.</span><span class="tag some">some evidence</span></li>
         <li><span class="grow">Keep your mouth busy: gum, seeds, water, mints.</span><span class="tag common">common advice</span></li>
+        <li><span class="grow">Swap the ritual: a nicotine-free pouch scratches the habit without feeding the dependence. Use it as a bridge, not forever.</span><span class="tag common">common advice</span></li>
+        <li><span class="grow">Nicotine gum or lozenge in place of a pouch. Ask your doctor first.</span><span class="tag some">some evidence</span></li>
         <li><span class="grow">Use your if-then plan for this trigger.</span><span class="tag some">some evidence</span></li>
         <li><span class="grow">Talk to a coach: <a href="tel:18007848669">1-800-QUIT-NOW</a></span><span class="tag proven">proven</span></li>
       </ul>
@@ -672,7 +792,7 @@ function banners(m) {
   const out = [];
   const t = todayKey();
   if (waitingSW) out.push({ id: 'upd', cls: 'good', ico: '⬆️', html: 'A new version of Last Can is ready.', act: '<button class="btn sm primary" data-a="apply-update">Update now</button>', sticky: true });
-  if (isIOS() && !isStandalone()) out.push({ id: 'install', cls: 'warn', ico: '📲', html: 'Install it: tap <b>Share</b> → <b>Add to Home Screen</b>. Then it works offline like a normal app, and your data stays put.', act: '<button class="btn sm" data-a="go" data-tab="more">How</button>' });
+  if (isIOS() && !isStandalone()) out.push({ id: 'install', cls: 'warn', ico: '📲', html: 'Install it: tap <b>Share</b> → <b>Add to Home Screen</b>. Then it works offline like a normal app. Install before you start logging: data logged here in Safari does <b>not</b> carry over to the installed app.', act: '<button class="btn sm" data-a="go" data-tab="more">How</button>' });
   if (m.ph === 'baseline') {
     const b = computeBaseline(t);
     const days = b.days;
@@ -683,7 +803,12 @@ function banners(m) {
   }
   if (m.ph === 'taper') {
     const dq = diffDays(t, S.plan.quitDate);
-    if (m.used > m.budget) out.push({ id: 'over', cls: 'bad', ico: '⚠️', html: `Over today's budget by ${round1(m.used - m.budget)} mg. No reset, no shame. Tomorrow's plan doesn't change. Try the craving timer before the next one.`, sticky: true });
+    if (m.used > m.budget) {
+      const fx = flexInfo();
+      out.push(fx && fx.beyond === 0
+        ? { id: 'over', cls: 'warn', ico: '🪫', html: `${round1(m.used - m.budget)} mg over today's budget, covered by your weekly flex (${round1(fx.left)} mg left this week). That's what it's for. Try the craving timer before the next one.`, sticky: true }
+        : { id: 'over', cls: 'bad', ico: '⚠️', html: `Past today's budget${fx ? ' and this week\'s flex' : ''}. No reset, no shame. Tomorrow's plan doesn't change. Try the craving timer before the next one.`, sticky: true });
+    }
     const r = readinessDue();
     if (r) out.push({ id: 'rd', cls: 'warn', ico: '🎯', html: `Quit day is in <b>${r.days} day${r.days === 1 ? '' : 's'}</b>. Quick readiness check?`, act: '<button class="btn sm primary" data-a="readiness">Check in</button>', sticky: true });
     else if (dq <= 7) out.push({ id: 'qd', ico: '🎯', html: `Quit day: <b>${esc(labelDay(S.plan.quitDate))}</b> (${dq} day${dq === 1 ? '' : 's'}).`, sticky: true });
@@ -692,6 +817,12 @@ function banners(m) {
     const q = quitStats();
     const marks = [1, 2, 3, 7, 14, 21, 30, 45, 60, 90, 120, 150, 180, 365];
     if (q && marks.includes(q.run) && (m.logs.length === 0)) out.push({ id: 'ms' + q.run, cls: 'good', ico: '🏆', html: `<b>${q.run} day${q.run === 1 ? '' : 's'} pouch-free.</b> ${q.run >= 30 ? 'That\'s a real habit change.' : q.run >= 7 ? 'The worst of withdrawal is usually behind you now.' : 'The first days are the hardest. You\'re doing it.'}` });
+  }
+  // Yesterday has nothing logged and no check-in: forgot, or genuinely pouch-free?
+  const y = addDays(t, -1);
+  const fl = firstLogKey();
+  if (m.ph !== 'quit' && phase(y) !== 'quit' && fl && y >= fl && !logsFor(y).length && !(S.days[y] && S.days[y].checked)) {
+    out.push({ id: 'gap', cls: 'warn', ico: '❓', html: '<b>Nothing logged yesterday.</b> Pouch-free, or forgot to log? Until you say, it\'s left out of your averages.', act: '<div class="row wrap"><button class="btn sm primary" data-a="markfree" data-k="' + y + '">Pouch-free 🎉</button><button class="btn sm" data-a="addpast" data-k="' + y + '">Forgot, add them</button></div>', sticky: true });
   }
   const daysSinceBackup = (Date.now() - (S.meta.lastBackup || S.meta.created)) / DAY;
   if (S.logs.length >= 5 && daysSinceBackup > 7) out.push({ id: 'backup', ico: '💾', html: 'It\'s been a week since your last backup. Save one to Files in case the phone resets.', act: '<button class="btn sm" data-a="backup">Back up</button>' });
@@ -732,14 +863,19 @@ function viewToday() {
       <div class="stats mt"><div class="stat"><div class="v">${q.total}</div><div class="l">total free days</div></div>
       <div class="stat"><div class="v">${q.daysSinceQuit + 1}</div><div class="l">days since quit day</div></div>
       <div class="stat"><div class="v">${moneySaved() != null ? money(moneySaved()) : '-'}</div><div class="l">saved</div></div></div>
+      ${wantOneCard()}
       ${withdrawalCard(q)}`;
   } else if (m.ph === 'taper') {
     const over = m.used > m.budget;
     const left = Math.max(0, m.budget - m.used);
+    const fx = flexInfo();
+    const hr = hoursRatio(m.k);
     hero = `<div class="ringwrap">${ring(m.used / m.budget, over ? '#e76624' : C_SERIES)}<div class="ringcenter"><div class="big num">${round1(left)}</div><div class="sub">of ${m.budget} mg left</div></div></div>`;
-    if (m.state === 'done') next = `<div class="next">Today's budget is used. <b>Done for today.</b></div>`;
+    if (m.state === 'done') next = `<div class="next">Today's budget is used. <b>Done for today.</b>${fx && fx.left > 0 ? `<br><span class="small">Weekly flex: ${round1(fx.left)} mg, for a genuinely rough moment, not a reflex.</span>` : ''}</div>`;
     else if (m.state === 'ready') next = `<div class="next ready"><b>You're clear for one</b>${m.fitsOnly ? ` (a ${m.fitsOnly} mg fits)` : ''}<br><span class="small">Or wait 10 more minutes and bank it.</span></div>`;
     else next = `<div class="next">Next one OK at <b>${fmtTime(m.nextAt)}</b><br><span class="small num" id="countdown">in ${fmtDur(m.nextAt - m.now)}</span></div>`;
+    next += `<p class="center tiny faint">${fx ? `Weekly flex ${round1(fx.left)}/${round1(fx.total)} mg` : ''}${hr > 1.02 ? ` · long day: budget +${Math.round((hr - 1) * 100)}%, paid back over the week` : hr < 0.98 ? ` · short day: budget ${Math.round((hr - 1) * 100)}%` : ''}</p>`;
+    if (m.state !== 'ready') next += wantOneCard();
   } else {
     const b = computeBaseline();
     const typ = b.byType[info.type];
@@ -769,6 +905,17 @@ function viewToday() {
   `;
 }
 
+// Shown when a pouch isn't on the table right now: what usually gets you at this
+// hour and what you planned to do instead.
+function wantOneCard() {
+  const s = nowSuggestion();
+  const body = s
+    ? `Around this time it's usually <b>${esc(s.trigger)}</b>. ${s.mine ? 'Your plan' : 'Try'}: <b>${esc(s.action)}</b>.`
+    : 'Delay 10 minutes, drink a glass of water, or take a short walk. Most urges fade if you don\'t feed them.';
+  return `<div class="card tight mt"><div class="small muted">Want one now?</div><p class="small">${body}</p>
+    <div class="row wrap"><button class="btn sm primary" data-a="craving">Ride it out (timer)</button>${s && !s.mine ? `<button class="btn sm" data-a="addplan" data-trig="${esc(s.trigger)}">Save as my plan</button>` : ''}</div></div>`;
+}
+
 function phaseLabel(ph) {
   if (ph === 'quit') return 'Quit phase';
   if (ph === 'taper') { const d = diffDays(todayKey(), S.plan.quitDate); return `Taper · quit in ${d}d`; }
@@ -776,7 +923,7 @@ function phaseLabel(ph) {
 }
 
 function logRow(l) {
-  return `<li data-a="editlog" data-id="${l.id}"><span class="t">${fmtTime(l.t)}</span><span class="grow"><b>${l.mg} mg</b>${l.trigger ? ` <span class="muted small">· ${esc(l.trigger)}</span>` : ''}</span>${l.lapse ? '<span class="tag common">slip</span>' : ''}${l.early ? `<span class="tag">${l.early}m early</span>` : ''}<span class="faint">›</span></li>`;
+  return `<li data-a="editlog" data-id="${l.id}"><span class="t">${fmtLogTime(l)}</span><span class="grow"><b>${l.mg} mg</b>${l.trigger ? ` <span class="muted small">· ${esc(l.trigger)}</span>` : ''}</span>${l.lapse ? '<span class="tag common">slip</span>' : ''}${l.early ? `<span class="tag">${l.early}m early</span>` : ''}<span class="faint">›</span></li>`;
 }
 
 function withdrawalCard(q) {
@@ -875,10 +1022,10 @@ function hourChart(n) {
   const dset = { work: new Set(), off: new Set() };
   for (let k = from; k <= t; k = addDays(k, 1)) { const ty = dayInfo(k).type === 'work' ? 'work' : 'off'; if (k >= (firstLogKey() || t)) dset[ty].add(k); }
   for (const l of S.logs) {
-    const k = dayKey(l.t);
+    const k = logKey(l);
     if (k < from || k > t) continue;
     const ty = dayInfo(k).type === 'work' ? 'work' : 'off';
-    (ty === 'work' ? work : off)[new Date(l.t).getHours()] += 1;
+    (ty === 'work' ? work : off)[logHour(l)] += 1;
   }
   const nw = Math.max(1, dset.work.size), no = Math.max(1, dset.off.size);
   const W = 340, H = 150, padL = 26, padB = 20, padT = 8;
@@ -912,7 +1059,7 @@ function viewInsights() {
   if (!S.logs.length) return `<h1>Insights</h1><p class="muted">Log a few pouches and your patterns show up here.</p>`;
   const t = todayKey();
   const from = addDays(t, -(n - 1));
-  const logs = S.logs.filter((l) => { const k = dayKey(l.t); return k >= from && k <= t; });
+  const logs = S.logs.filter((l) => { const k = logKey(l); return k >= from && k <= t; });
   // Averages use completed days only, so a half-finished today doesn't drag them down.
   const done = series.length > 1 ? series.filter((d) => d.k !== t) : series;
   const days = Math.max(1, done.length);
@@ -967,7 +1114,7 @@ function viewInsights() {
 // ----- Plan -----
 function newDraft() {
   const t = todayKey();
-  const b = computeBaseline(t);
+  const b = computeBaseline(S.plan && S.plan.start < t ? S.plan.start : t);
   return { startOpt: 'tomorrow', method: 'stepdown', weeks: 2, quitDate: addDays(t, 15), manualMg: b.days >= 3 ? null : '', baseline: b };
 }
 function draftPlan(d) {
@@ -990,8 +1137,9 @@ function viewPlan() {
     top = draft ? planBuilder() : `
       <div class="card">
         <h2>Where you are</h2>
-        <p>${b.days ? `<b>${b.days}</b> day${b.days === 1 ? '' : 's'} of baseline logged. Average <b>${round1(b.mgAll)} mg</b> / ${round1(b.pouchesAll)} pouches a day.` : 'No baseline data yet. Log normally for a week first.'}</p>
-        ${b.days ? `<div class="stats mt">${['work', 'off', 'event'].map((ty) => `<div class="stat"><div class="v">${b.byType[ty] && b.byType[ty].n ? round1(b.byType[ty].mg) : '-'}</div><div class="l">${DAY_TYPES[ty].label} mg (${b.byType[ty] ? b.byType[ty].n : 0}d)</div></div>`).join('')}</div>` : ''}
+        <p>${b.days ? `<b>${b.days}</b> day${b.days === 1 ? '' : 's'} of baseline logged. Average <b>${round1(b.mgAll)} mg</b> / ${round1(b.pouchesAll)} pouches a day${b.days >= 4 ? `; a typical day runs <b>${Math.round(b.lo)}–${Math.round(b.hi)} mg</b>` : ''}.` : 'No baseline data yet. Log normally for a week first.'}${b.skipped ? ` <span class="small muted">(${b.skipped} unlogged day${b.skipped === 1 ? '' : 's'} left out.)</span>` : ''}</p>
+        ${b.days ? `<div class="stats mt">${['work', 'off', 'event'].map((ty) => { const x = b.byType[ty]; return `<div class="stat"><div class="v">${x && x.n ? round1(x.mg) : '-'}</div><div class="l">${DAY_TYPES[ty].label} mg (${x ? x.n : 0}d)${x && x.n >= 3 ? `<br>${Math.round(x.lo)}–${Math.round(x.hi)}` : ''}</div></div>`; }).join('')}</div>
+        <p class="tiny faint mt">Your use swings day to day, and that's normal. Each day type gets its own budget, long days get a bit more, and a weekly flex covers rough days.</p>` : ''}
         <p class="small muted mt">The research says: <b>the quit date is the thing that matters.</b> Cutting down first works about as well as stopping outright, <i>if</i> you actually reach quit day. Most people who fail at a gradual taper drift off before quit day. So the taper here is short and the date is the anchor.</p>
         <button class="btn primary block mt" data-a="build" ${b.days < 1 ? '' : ''}>${b.days >= 7 ? 'Build my plan' : `Build a plan anyway${b.days ? '' : ' (enter your usual amount)'}`}</button>
       </div>`;
@@ -1106,6 +1254,7 @@ function viewMore() {
         <label class="field"><span>Pouches per can</span><input type="number" inputmode="numeric" id="s-ppc" value="${s.pouchesPerCan}"></label>
       </div>
       <label class="field"><span>Strengths you use (mg, comma-separated; first two get big buttons)</span><input type="text" id="s-str" value="${esc(s.strengths.join(', '))}"></label>
+      <label class="field"><span>Away / traveling until (days without a check-in count as Travel, not workdays)</span><input type="date" id="s-away" value="${esc(s.awayUntil || '')}"></label>
       <h3>Workdays</h3>
       <div class="chips" id="s-wd">${[1, 2, 3, 4, 5, 6, 0].map((d) => `<button class="chip ${s.workDays.includes(d) ? 'on' : ''}" data-a="wdtoggle" data-d="${d}">${WEEKDAYS[d]}</button>`).join('')}</div>
       <div class="grid2 mt">
@@ -1222,6 +1371,18 @@ function renderTabs() {
   nav.innerHTML = items.map(([id, i, l]) => `<button class="${tab === id ? 'on' : ''}" data-a="go" data-tab="${id}"><span class="i">${i}</span>${l}</button>`).join('');
 }
 function render() {
+  try { renderInner(); }
+  catch (e) {
+    // Last-ditch screen: never leave a blank app with the user's data stuck inside.
+    console.error(e);
+    $('#tabs').hidden = true;
+    app.innerHTML = `<h1>Something broke</h1><p class="muted">Your data is still on this phone. Save a copy first, then try again.</p>
+      <p class="tiny faint">${esc(e && e.message)}</p>
+      <button class="btn block primary mt" data-a="rawcopy">Copy my data</button>
+      <button class="btn block mt" data-a="reload">Try again</button>`;
+  }
+}
+function renderInner() {
   if (!S.settings.onboarded) app.innerHTML = viewOnboarding();
   else if (tab === 'today') app.innerHTML = viewToday();
   else if (tab === 'history') app.innerHTML = viewHistory();
@@ -1246,6 +1407,12 @@ async function shareOrDownload(name, text, type) {
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file], title: name }); return true; }
     catch (e) { if (e && e.name === 'AbortError') return false; }
+  }
+  // In an installed iPhone app a download link can strand you on a blank page.
+  // Show the text to copy instead and don't claim it was saved.
+  if (isIOS() || isStandalone()) {
+    textSheet(name, text, 'Sharing isn\'t available here. Copy this and paste it into Notes or a file in Files.');
+    return false;
   }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(file);
@@ -1301,9 +1468,9 @@ function doctorSummary() {
 function doctorCSV() {
   const rows = [['date', 'time', 'day', 'day_type', 'mg', 'trigger', 'early_min', 'slip']];
   [...S.logs].sort((a, b) => a.t - b.t).forEach((l) => {
-    const d = new Date(l.t);
-    const k = dayKey(l.t);
-    rows.push([fmtKey(d), `${pad(d.getHours())}:${pad(d.getMinutes())}`, k, dayInfo(k).type, l.mg, l.trigger || '', l.early || '', l.lapse ? 'yes' : '']);
+    const d = wall(l.t, l.o);
+    const k = logKey(l);
+    rows.push([`${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`, `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`, k, dayInfo(k).type, l.mg, l.trigger || '', l.early || '', l.lapse ? 'yes' : '']);
   });
   return rows.map((r) => r.map((c) => /[",\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c).join(',')).join('\n');
 }
@@ -1312,6 +1479,10 @@ const actions = {
   go(el) { tab = el.dataset.tab; draft = tab === 'plan' ? draft : null; chartSel = null; render(); window.scrollTo(0, 0); },
   log(el) { logPouch(Number(el.dataset.mg)); },
   logmore() { customLogSheet(); },
+  reload() { location.reload(); },
+  rawcopy() { textSheet('Your raw data', localStorage.getItem(KEY) || '', 'Save this text somewhere safe (Notes, Files). It can be restored later.'); },
+  addpast(el) { const t = keyToDate(el.dataset.k); t.setHours(12, 0, 0, 0); customLogSheet(t.getTime()); },
+  markfree(el) { const k = el.dataset.k; const i = dayInfo(k); S.days[k] = { type: i.type, wake: i.wake, sleep: i.sleep, checked: true }; save(); render(); toast('Marked pouch-free. Nice.'); },
   craving() { cravingSheet(); },
   checkin() { checkinSheet(); },
   editday(el) { checkinSheet(el.dataset.k); },
@@ -1361,6 +1532,13 @@ const actions = {
     s.wake.work = val('s-ww') || s.wake.work; s.sleep.work = val('s-sw') || s.sleep.work;
     s.wake.off = val('s-wo') || s.wake.off; s.sleep.off = val('s-so') || s.sleep.off;
     s.rollover = Number(val('s-roll'));
+    const away = val('s-away');
+    if (away !== (s.awayUntil || '')) {
+      // Extending a trip keeps its start; a new trip (old one over or none) starts today.
+      const ongoing = s.awayUntil && s.awayFrom && s.awayUntil >= todayKey();
+      s.awayUntil = away;
+      s.awayFrom = away ? (ongoing ? s.awayFrom : todayKey()) : '';
+    }
     save(); render(); toast('Settings saved');
   },
   async backup() {
@@ -1377,10 +1555,11 @@ const actions = {
         let data;
         try { data = JSON.parse(txt); } catch (e) { toast('That file isn\'t a Last Can backup'); return; }
         if (!data || !Array.isArray(data.logs) || !data.settings) { toast('That file isn\'t a Last Can backup'); return; }
-        confirmSheet('Restore backup?', `This replaces everything on this phone with the backup (${data.logs.length} entries).`, 'Restore', () => {
-          localStorage.setItem(KEY, JSON.stringify(data));
-          S = load(); save();
-          toast('Backup restored');
+        const clean = sanitize(data);
+        confirmSheet('Restore backup?', `This replaces everything on this phone with the backup (${clean.logs.length} entries). Your current data is kept as an undo until the next restore or erase.`, 'Restore', () => {
+          snapshot();
+          S = clean; save();
+          toast('Backup restored', 'Undo', undoSnapshot, 8000);
         });
       });
       inp.value = '';
@@ -1400,7 +1579,9 @@ const actions = {
   doccsv() { shareOrDownload(`pouch-log-${todayKey()}.csv`, doctorCSV(), 'text/csv'); },
   reset() {
     confirmSheet('Erase everything?', 'All logs, plans and settings on this phone will be deleted. Back up first if you might want them.', 'Erase all', () => {
+      snapshot();
       localStorage.removeItem(KEY); S = load(); tab = 'today'; draft = null;
+      toast('Erased', 'Undo', undoSnapshot, 8000);
     });
   },
   onboard() {
@@ -1423,6 +1604,22 @@ const actions = {
   }
 };
 
+function undoSnapshot() {
+  const prev = localStorage.getItem(KEY + '.prev');
+  if (!prev) return;
+  localStorage.setItem(KEY, prev);
+  S = load(); render(); toast('Previous data is back');
+}
+function textSheet(title, text, note) {
+  const el = openSheet(`<h2>${esc(title)}</h2>${note ? `<p class="small muted">${esc(note)}</p>` : ''}
+    <textarea style="min-height:260px;font-size:12px;font-family:ui-monospace,Menlo,monospace" readonly>${esc(text)}</textarea>
+    <button class="btn primary block mt" data-x="copy">Copy</button>`);
+  $('[data-x=copy]', el).onclick = async () => {
+    try { await navigator.clipboard.writeText(text); toast('Copied'); }
+    catch (e) { const ta = $('textarea', el); ta.focus(); ta.select(); toast('Selected. Tap Copy in the menu.'); }
+  };
+}
+
 function captureDraftInputs() {
   if (!draft) return;
   const mg = document.getElementById('pb-mg');
@@ -1438,7 +1635,8 @@ document.addEventListener('click', (e) => {
   if (fn) { e.preventDefault(); fn(el); }
 });
 document.addEventListener('change', (e) => {
-  if (e.target.id === 'pb-date' || e.target.id === 'pb-mg') { captureDraftInputs(); render(); }
+  if (e.target.id === 'pb-date') { captureDraftInputs(); render(); }
+  if (e.target.id === 'notes') { S.notes = e.target.value; save(); }
 });
 
 // ---------- live refresh ----------
@@ -1448,12 +1646,15 @@ setInterval(() => {
   if (a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) return;
   if (tab === 'today') render();
 }, 15000);
-let lastDay = todayKey();
+let lastDay = null;
+const typing = () => { const a = document.activeElement; return !!(a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)); };
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  if (todayKey() !== lastDay) { lastDay = todayKey(); tab = 'today'; }
-  if (!sheetOpen) render();
   if (swReg) swReg.update().catch(() => {});
+  const newDay = todayKey() !== lastDay;
+  if (newDay) { lastDay = todayKey(); if (!sheetOpen && !typing()) tab = 'today'; }
+  // Never wipe something half-typed or an open sheet just because you switched apps.
+  if (!sheetOpen && !typing() && (tab === 'today' || newDay)) render();
 });
 
 // ---------- service worker ----------
@@ -1467,13 +1668,15 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       const nw = reg.installing;
       if (!nw) return;
       nw.addEventListener('statechange', () => {
-        if (nw.state === 'installed' && navigator.serviceWorker.controller) { waitingSW = reg; if (!sheetOpen) render(); }
+        if (nw.state === 'installed' && navigator.serviceWorker.controller) { waitingSW = reg; if (!sheetOpen && !typing()) render(); }
       });
     });
   }).catch((e) => console.warn('SW registration failed', e));
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (applyingUpdate) location.reload(); });
 }
 
+S = load();
+lastDay = todayKey();
 render();
 // Expose for debugging/testing in the browser console only.
 window.__lastcan = { get state() { return S; }, todayModel, budgetFor, computeBaseline, phase, dayKey };
