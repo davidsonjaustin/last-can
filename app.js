@@ -6,15 +6,32 @@
 // ---------- constants ----------
 const KEY = 'lastcan.v1';
 const DAY = 864e5;
+// What kind of day it is (one per day)...
 const DAY_TYPES = {
-  work:   { label: 'Workday',      ico: '💼' },
-  off:    { label: 'Day off',      ico: '🛋️' },
-  travel: { label: 'Travel',       ico: '✈️' },
-  event:  { label: 'Event / late', ico: '🎉' }
+  work:   { label: 'Workday', ico: '💼' },
+  off:    { label: 'Day off', ico: '🛋️' },
+  travel: { label: 'Travel',  ico: '✈️' }
+};
+// ...and what's on it (any number). Each one nudges the day's budget. The nudge is
+// learned from your own logs once there's data; these are only the starting guesses.
+const DAY_TAGS = {
+  long:   { label: 'Long day',       ico: '⏳', mult: 1.15 },
+  stress: { label: 'Stressful',      ico: '😣', mult: 1.15 },
+  drink:  { label: 'Drinking',       ico: '🍺', mult: 1.3 },
+  game:   { label: 'Gaming',         ico: '🎮', mult: 1.15 },
+  social: { label: 'Party / social', ico: '🎉', mult: 1.25 },
+  drive:  { label: 'Lots of driving', ico: '🚗', mult: 1.1 },
+  sick:   { label: 'Sick / tired',   ico: '🤒', mult: 1.0 }
 };
 const TRIGGERS = ['Bored', 'Work stress', 'After a meal', 'Coffee', 'Driving', 'Drinking', 'Social', 'Screens / gaming', 'Just woke up', 'Anxious', 'Tired', 'Habit'];
-const MOODS = { good: '🙂 Good', meh: '😐 Meh', stressed: '😣 Stressed', tired: '😴 Tired' };
 const WD = { none: 'None', mild: 'Mild', moderate: 'Moderate', rough: 'Rough' };
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+function defaultWeek() {
+  return [0, 1, 2, 3, 4, 5, 6].map((d) => (d >= 1 && d <= 5)
+    ? { kind: 'work', wake: '06:30', sleep: '22:30', tags: [] }
+    : { kind: 'off', wake: '08:30', sleep: '23:30', tags: [] });
+}
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const C_SERIES = '#2fae8c';           // single-series bars (validated vs dark surface)
 const C_WORK = '#338ced', C_OFF = '#e76624'; // two-series pair, validated (CVD ΔE 27.5)
@@ -40,9 +57,7 @@ function defaultState() {
     settings: {
       onboarded: false,
       rollover: 4,
-      workDays: [1, 2, 3, 4, 5],
-      wake: { work: '06:30', off: '08:30' },
-      sleep: { work: '22:30', off: '23:30' },
+      week: defaultWeek(),   // index = JS weekday (0 = Sunday): your usual kind, hours and activities
       pricePerCan: null,
       pouchesPerCan: 15,
       strengths: [3, 6],
@@ -51,10 +66,10 @@ function defaultState() {
       why: ''
     },
     logs: [],      // {id, t, mg, trigger?, early?, lapse?}
-    days: {},      // key -> {type, wake, sleep, mood?, wd?, checked}
+    days: {},      // key -> {type, wake, sleep, tags[], wd?, checked}  (a check-in; overrides the usual week)
     cravings: [],  // {id, start, end, outcome:'passed'|'used', trigger?}
     ifthen: [],    // {id, trigger, action}
-    plan: null,    // {start, quitDate, method, base:{work,off,travel,event}, pouchesPerDay, created}
+    plan: null,    // {start, quitDate, method, base:{work,off,travel}, tagMult:{tag:x}, pouchesPerDay, created}
     notes: '',
     meta: { created: Date.now(), lastBackup: 0, dismissed: {}, quitMoves: 0, readiness: {} }
   };
@@ -70,19 +85,28 @@ function sanitize(s) {
   const st = isObj(s.settings) ? s.settings : {};
   const out = {
     ...d, ...s,
-    settings: { ...d.settings, ...st,
-      wake: { ...d.settings.wake, ...(isObj(st.wake) ? st.wake : {}) },
-      sleep: { ...d.settings.sleep, ...(isObj(st.sleep) ? st.sleep : {}) } },
+    settings: { ...d.settings, ...st },
     meta: { ...d.meta, ...(isObj(s.meta) ? s.meta : {}) }
   };
   const set = out.settings;
-  for (const b of ['work', 'off']) {
-    if (!isHM(set.wake[b])) set.wake[b] = d.settings.wake[b];
-    if (!isHM(set.sleep[b])) set.sleep[b] = d.settings.sleep[b];
-  }
+  // Usual week. Older saves had workDays + workday/day-off hours: convert them.
+  const oldWake = isObj(st.wake) ? st.wake : {}, oldSleep = isObj(st.sleep) ? st.sleep : {};
+  const oldWork = Array.isArray(st.workDays) ? st.workDays : null;
+  const dw = defaultWeek();
+  set.week = [0, 1, 2, 3, 4, 5, 6].map((i) => {
+    const w = Array.isArray(st.week) && isObj(st.week[i]) ? st.week[i] : null;
+    const kind = w && DAY_TYPES[w.kind] ? w.kind : (oldWork ? (oldWork.includes(i) ? 'work' : 'off') : dw[i].kind);
+    const b = kind === 'work' ? 'work' : 'off';
+    return {
+      kind,
+      wake: w && isHM(w.wake) ? w.wake : (isHM(oldWake[b]) ? oldWake[b] : dw[i].wake),
+      sleep: w && isHM(w.sleep) ? w.sleep : (isHM(oldSleep[b]) ? oldSleep[b] : dw[i].sleep),
+      tags: w && Array.isArray(w.tags) ? w.tags.filter((t) => DAY_TAGS[t]) : []
+    };
+  });
+  delete set.wake; delete set.sleep; delete set.workDays;
   set.strengths = Array.isArray(set.strengths) ? set.strengths.map(Number).filter((x) => x > 0 && x <= 50) : [];
   if (!set.strengths.length) set.strengths = [3, 6];
-  if (!Array.isArray(set.workDays)) set.workDays = d.settings.workDays;
   set.rollover = clamp(Number(set.rollover) || 0, 0, 6);
   out.logs = (Array.isArray(s.logs) ? s.logs : []).filter((l) => isObj(l) && l.t > 0 && l.mg > 0)
     .map((l) => ({ ...l, id: l.id || uid(), o: Number.isFinite(l.o) ? l.o : tzo(l.t) }));
@@ -91,10 +115,13 @@ function sanitize(s) {
   out.days = {};
   if (isObj(s.days)) for (const [k, v] of Object.entries(s.days)) {
     if (!isKey(k) || !isObj(v)) continue;
-    out.days[k] = { ...v, type: DAY_TYPES[v.type] ? v.type : undefined, wake: isHM(v.wake) ? v.wake : undefined, sleep: isHM(v.sleep) ? v.sleep : undefined };
+    // Older "Event / late" days become the usual kind plus a Party / social tag.
+    const tags = Array.isArray(v.tags) ? v.tags.filter((t) => DAY_TAGS[t]) : (v.type === 'event' ? ['social'] : undefined);
+    out.days[k] = { ...v, type: DAY_TYPES[v.type] ? v.type : undefined, tags, wake: isHM(v.wake) ? v.wake : undefined, sleep: isHM(v.sleep) ? v.sleep : undefined };
+    delete out.days[k].mood;
   }
   const p = s.plan;
-  out.plan = isObj(p) && isKey(p.start) && isKey(p.quitDate) && isObj(p.base) ? p : null;
+  out.plan = isObj(p) && isKey(p.start) && isKey(p.quitDate) && isObj(p.base) ? { ...p, tagMult: isObj(p.tagMult) ? p.tagMult : {} } : null;
   if (!isObj(out.meta.dismissed)) out.meta.dismissed = {};
   if (!isObj(out.meta.readiness)) out.meta.readiness = {};
   out.notes = typeof s.notes === 'string' ? s.notes : '';
@@ -196,24 +223,29 @@ function logsByDay() {
   return m;
 }
 const logsFor = (k) => S.logs.filter((l) => logKey(l) === k).sort((a, b) => a.t - b.t);
-function defaultType(k) {
+// Your usual plan for a date, from the usual week (or Travel while away).
+function templateFor(k) {
   const s = S.settings;
-  if (s.awayUntil && k <= s.awayUntil && k >= (s.awayFrom || k)) return 'travel';
-  return s.workDays.includes(keyToDate(k).getDay()) ? 'work' : 'off';
+  const w = s.week[keyToDate(k).getDay()];
+  const away = s.awayUntil && k <= s.awayUntil && k >= (s.awayFrom || k);
+  return { type: away ? 'travel' : w.kind, wake: w.wake, sleep: w.sleep, tags: away ? [] : [...w.tags] };
 }
+const defaultType = (k) => templateFor(k).type;
 const quantile = (a, q) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const i = (s.length - 1) * q; const lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo); };
+// What a day actually looks like: a check-in for that date overrides the usual week.
 function dayInfo(k) {
   const r = S.days[k] || {};
-  const type = r.type || defaultType(k);
-  const base = type === 'work' ? 'work' : 'off';
+  const t = templateFor(k);
   return {
-    type,
-    wake: r.wake || S.settings.wake[base],
-    sleep: r.sleep || S.settings.sleep[base],
-    mood: r.mood, wd: r.wd,
+    type: r.type || t.type,
+    wake: r.wake || t.wake,
+    sleep: r.sleep || t.sleep,
+    tags: Array.isArray(r.tags) ? r.tags : t.tags,
+    wd: r.wd,
     checked: !!r.checked
   };
 }
+const tagLabel = (tags) => tags.map((t) => DAY_TAGS[t] ? DAY_TAGS[t].ico + ' ' + DAY_TAGS[t].label : '').filter(Boolean).join(', ');
 function wakeSleep(k) {
   const info = dayInfo(k);
   // Up before the rollover hour (early flight): the day starts at rollover, not tomorrow.
@@ -239,29 +271,33 @@ function phase(k = todayKey(), plan = S.plan) {
   return 'baseline';
 }
 
-// Baseline from logged days before `endKey` (exclusive). Days with no logs count as zero
-// once tracking has started.
+// Baseline from logged days before endKey (exclusive), split by kind of day and by
+// what was on the day. Unlogged, un-checked-in days are left out (probably forgotten).
 function computeBaseline(endKey = todayKey()) {
   const first = firstLogKey();
-  const res = { days: 0, skipped: 0, byType: {}, mgAll: 0, pouchesAll: 0, lo: null, hi: null, firstGapMin: null, start: first };
+  const res = { days: 0, skipped: 0, byType: {}, byTag: {}, list: [], mgAll: 0, pouchesAll: 0, lo: null, hi: null, firstGapMin: null, start: first };
   if (!first || first >= endKey) return res;
   const m = logsByDay();
-  const per = { work: [], off: [], travel: [], event: [] };
+  const per = { work: [], off: [], travel: [] }, plain = { work: [], off: [], travel: [] };
   const all = [], pouches = [], gaps = [];
   for (let k = first; k < endKey; k = addDays(k, 1)) {
     const ls = m.get(k) || [];
-    // A day with nothing logged and no check-in is probably a day you forgot to log,
-    // not a pouch-free day. Leave it out so it can't drag the baseline down.
     if (!ls.length && !(S.days[k] && S.days[k].checked)) { res.skipped++; continue; }
     const mg = sum(ls.map((l) => l.mg));
-    const t = dayInfo(k).type;
-    per[t].push(mg);
+    const info = dayInfo(k);
+    per[info.type].push(mg);
+    if (!info.tags.length) plain[info.type].push(mg);
+    res.list.push({ k, type: info.type, tags: info.tags, mg });
     all.push(mg);
     pouches.push(ls.length);
     if (ls.length) gaps.push((ls[0].t - wakeSleep(k).wake) / 60000);
   }
   res.days = all.length;
-  for (const t in per) res.byType[t] = { n: per[t].length, mg: avg(per[t]), lo: quantile(per[t], 0.25), hi: quantile(per[t], 0.75) };
+  for (const t in per) res.byType[t] = { n: per[t].length, mg: avg(per[t]), lo: quantile(per[t], 0.25), hi: quantile(per[t], 0.75), plainN: plain[t].length, plainMg: avg(plain[t]) };
+  for (const tag in DAY_TAGS) {
+    const xs = res.list.filter((d) => d.tags.includes(tag)).map((d) => d.mg);
+    if (xs.length) res.byTag[tag] = { n: xs.length, mg: avg(xs) };
+  }
   res.mgAll = avg(all);
   res.lo = quantile(all, 0.25);
   res.hi = quantile(all, 0.75);
@@ -271,14 +307,31 @@ function computeBaseline(endKey = todayKey()) {
   return res;
 }
 
+// Budget base per kind of day, preferring "plain" days (nothing special on) so that
+// Friday game nights don't inflate every other workday.
 function baseFromBaseline(b, manualMg) {
   const all = b.days >= 3 ? b.mgAll : (manualMg || b.mgAll || 30);
-  const pick = (t, min) => (b.byType[t] && b.byType[t].n >= min ? b.byType[t].mg : null);
-  const work = pick('work', 2) ?? all;
-  const off = pick('off', 2) ?? all;
-  const travel = pick('travel', 2) ?? off;
-  const event = pick('event', 2) ?? Math.max(work, off) * 1.3;
-  return { work: round1(work), off: round1(off), travel: round1(travel), event: round1(event) };
+  const pick = (t) => { const x = b.byType[t]; if (!x) return null; if (x.plainN >= 3) return x.plainMg; return x.n >= 2 ? x.mg : null; };
+  const work = pick('work') ?? all;
+  const off = pick('off') ?? all;
+  const travel = pick('travel') ?? off;
+  return { work: round1(work), off: round1(off), travel: round1(travel) };
+}
+// How much each activity moves your use, learned from your own days (needs 2+ days
+// with that tag); otherwise the starting guess in DAY_TAGS.
+function learnTagMult(b, base) {
+  const out = {};
+  for (const tag in DAY_TAGS) {
+    const ratios = b.list.filter((d) => d.tags.includes(tag) && base[d.type] > 0)
+      .map((d) => d.mg / base[d.type] / tagMultOf(d.tags.filter((x) => x !== tag), {}));
+    out[tag] = ratios.length >= 2 ? Math.round(clamp(median(ratios), 0.8, 1.8) * 100) / 100 : DAY_TAGS[tag].mult;
+  }
+  return out;
+}
+function tagMultOf(tags, learned) {
+  let m = 1;
+  for (const t of tags) if (DAY_TAGS[t]) m *= (learned && learned[t]) || DAY_TAGS[t].mult;
+  return clamp(m, 0.6, 1.8);
 }
 
 function taperFraction(plan, k) {
@@ -291,39 +344,46 @@ function taperFraction(plan, k) {
   return x <= 0.5 ? 1 - x : 0.5 - (x - 0.5) * 0.5;
 }
 function rawBudget(plan, k, type) {
-  return plan.base[type] * taperFraction(plan, k);
+  return (plan.base[type] ?? plan.base.off) * taperFraction(plan, k);
 }
 // Awake minutes between two clock times; bedtime after midnight wraps.
 function awakeMin(wake, sleep) {
   const d = ((toMin(sleep) - toMin(wake)) % 1440 + 1440) % 1440;
   return d || 960;
 }
-// Longer days carry more cravings. When you've checked in with a later (or earlier)
-// bedtime than usual, scale the budget by waking hours, within ±30%.
+// Longer days carry more cravings: if today's hours differ from your usual for this
+// weekday, scale by waking hours, within ±30%.
 function hoursRatio(k) {
   const r = S.days[k];
   if (!r || !r.checked) return 1;
-  const info = dayInfo(k);
-  const base = info.type === 'work' ? 'work' : 'off';
-  const normal = awakeMin(S.settings.wake[base], S.settings.sleep[base]);
-  return clamp(awakeMin(info.wake, info.sleep) / normal, 0.7, 1.3);
+  const info = dayInfo(k), t = templateFor(k);
+  return clamp(awakeMin(info.wake, info.sleep) / awakeMin(t.wake, t.sleep), 0.7, 1.3);
 }
+// The day as planned in your usual week (your normal Friday night is part of the plan).
+function templateRaw(plan, k) {
+  const t = templateFor(k);
+  return rawBudget(plan, k, t.type) * tagMultOf(t.tags, plan.tagMult);
+}
+// The day as it actually is (check-in kind, activities and hours).
 function dayRaw(plan, k) {
-  return rawBudget(plan, k, dayInfo(k).type) * hoursRatio(k);
+  const info = dayInfo(k);
+  const mult = clamp(tagMultOf(info.tags, plan.tagMult) * hoursRatio(k), 0.5, 1.8);
+  return rawBudget(plan, k, info.type) * mult;
 }
-// Today's mg budget, or null when there is no cap (baseline), 0 once quit.
-function budgetFor(k, plan = S.plan, typeOverride) {
+// A day's mg budget: null = no cap (baseline), 0 once quit.
+// mode 'template' = the usual-week budget for that date (plan previews).
+function budgetFor(k, plan = S.plan, mode) {
   const ph = phase(k, plan);
   if (ph === 'baseline') return null;
   if (ph === 'quit') return 0;
-  if (typeOverride) return Math.max(3, Math.round(rawBudget(plan, k, typeOverride) / 3) * 3);
+  if (mode === 'template') return Math.max(3, Math.round(templateRaw(plan, k) / 3) * 3);
   let raw = dayRaw(plan, k);
-  // Big days borrow: whatever an event or long day got above a normal day for that
-  // weekday is paid back over the next 6 days, so the week still goes down.
+  // Unplanned big days borrow: anything above your usual for that weekday is paid back
+  // over the next 6 days, so the week still goes down. Your routine isn't charged.
   for (let j = 1; j <= 6; j++) {
     const kj = addDays(k, -j);
     if (kj < plan.start) break;
-    const extra = dayRaw(plan, kj) - rawBudget(plan, kj, defaultType(kj));
+    const extra = dayRaw(plan, kj) - templateRaw(plan, kj);
     if (extra > 0) raw -= extra / 6;
   }
   return Math.max(3, Math.round(raw / 3) * 3);
@@ -603,68 +663,89 @@ function editLogSheet(id) {
 }
 
 // ---------- check-in ----------
-function checkinSheet(k = todayKey()) {
+function checkinSheet(k = todayKey(), startEditing = false) {
   const info = dayInfo(k);
-  const r = S.days[k] || {};
-  let type = info.type;
-  const baseSleep = () => S.settings.sleep[type === 'work' ? 'work' : 'off'];
-  const baseWake = () => S.settings.wake[type === 'work' ? 'work' : 'off'];
-  let wake = r.wake || baseWake();
-  let sleep = r.sleep || baseSleep();
-  let mood = r.mood, wd = r.wd;
+  const tpl = templateFor(k);
+  const dow = keyToDate(k).getDay();
+  const dayName = DAY_NAMES[dow];
+  let type = info.type, wake = info.wake, sleep = info.sleep, tags = [...info.tags], wd = info.wd;
+  let editing = startEditing || info.checked || k !== todayKey();
+  let makeUsual = false;
   const inQuit = phase(k) === 'quit';
-  const lateOf = (n) => fromMin(toMin(baseSleep()) + n);
-  const sleepChoice = () => (sleep === baseSleep() ? 'normal' : sleep === lateOf(120) ? 'late' : sleep === lateOf(240) ? 'vlate' : 'custom');
-  const el = openSheet(`<h2>${k === todayKey() ? 'How does today look?' : 'Day details: ' + esc(labelDay(k))}</h2>
-    <div id="ci-body"></div>
-    <button class="btn primary block mt2" data-x="save">Save</button>`);
+  const lateOf = (n) => fromMin(toMin(tpl.sleep) + n);
+  const sleepChoice = () => (sleep === tpl.sleep ? 'normal' : sleep === lateOf(120) ? 'late' : sleep === lateOf(240) ? 'vlate' : 'custom');
+  const summary = (t) => `${DAY_TYPES[t.type].ico} ${DAY_TYPES[t.type].label} · ${fmtHM(t.wake)}–${fmtHM(t.sleep)}${t.tags.length ? ' · ' + esc(tagLabel(t.tags)) : ''}`;
+  const el = openSheet(`<h2>${k === todayKey() ? 'How does today look?' : 'Day details: ' + esc(labelDay(k))}</h2><div id="ci-body"></div>`);
   const body = $('#ci-body', el);
+  const risky = () => tags.some((t) => ['drink', 'social', 'game', 'stress'].includes(t));
+  const wdChips = () => (inQuit ? `<h3>Withdrawal yesterday</h3><div class="chips">${Object.entries(WD).map(([v, l]) => `<button class="chip ${wd === v ? 'on' : ''}" data-wd="${v}">${l}</button>`).join('')}</div>` : '');
   function draw() {
-    body.innerHTML = `
-      <h3>Kind of day</h3>
-      <div class="chips">${Object.entries(DAY_TYPES).map(([t, d]) => `<button class="chip ${type === t ? 'on' : ''}" data-type="${t}">${d.ico} ${d.label}</button>`).join('')}</div>
-      <div class="grid2 mt">
-        <label class="field"><span>Up at</span><input type="time" id="ci-wake" value="${wake}"></label>
-        <label class="field"><span>Bed around</span><input type="time" id="ci-sleep" value="${sleep}"></label>
-      </div>
-      <div class="seg" id="ci-late">
-        <button data-late="normal" class="${sleepChoice() === 'normal' ? 'on' : ''}">Normal</button>
-        <button data-late="late" class="${sleepChoice() === 'late' ? 'on' : ''}">Late (+2h)</button>
-        <button data-late="vlate" class="${sleepChoice() === 'vlate' ? 'on' : ''}">Very late (+4h)</button>
-      </div>
-      <h3>Mood (optional)</h3>
-      <div class="chips">${Object.entries(MOODS).map(([v, l]) => `<button class="chip ${mood === v ? 'on' : ''}" data-mood="${v}">${l}</button>`).join('')}</div>
-      ${inQuit ? `<h3>Withdrawal yesterday</h3>
-      <div class="chips">${Object.entries(WD).map(([v, l]) => `<button class="chip ${wd === v ? 'on' : ''}" data-wd="${v}">${l}</button>`).join('')}</div>` : ''}
-      ${type === 'event' && phase(k) === 'taper' ? '<p class="small muted mt">Event days get about 30% more. The extra is paid back over the next 6 days, so your week still goes down.</p>' : ''}
-      ${type === 'event' && inQuit ? '<p class="small muted mt">High-risk day. Decide now what you\'ll do when it hits (see your if-then plans), and keep the craving timer handy.</p>' : ''}`;
-    body.querySelectorAll('[data-type]').forEach((b) => b.onclick = () => {
-      const wasDefaultWake = wake === baseWake();
-      const choice = sleepChoice();
-      type = b.dataset.type;
-      if (wasDefaultWake) wake = baseWake();
-      sleep = choice === 'late' ? lateOf(120) : choice === 'vlate' ? lateOf(240) : choice === 'normal' ? baseSleep() : sleep;
-      draw();
+    if (!editing) {
+      body.innerHTML = `
+        <div class="card tight accent"><div class="small muted">Your usual ${dayName}</div><div>${summary(tpl)}</div></div>
+        ${wdChips()}
+        <button class="btn primary block mt" data-x="usual">Yep, usual ${dayName}</button>
+        <button class="btn block mt" data-x="edit">Something's different today</button>`;
+      $('[data-x=usual]', body).onclick = () => {
+        S.days[k] = { type: tpl.type, wake: tpl.wake, sleep: tpl.sleep, tags: [...tpl.tags], wd, checked: true };
+        save(); closeSheet();
+      };
+      $('[data-x=edit]', body).onclick = () => { editing = true; draw(); };
+    } else {
+      body.innerHTML = `
+        <p class="tiny faint">Usual ${dayName}: ${summary(tpl)}</p>
+        <h3>Kind of day</h3>
+        <div class="chips">${Object.entries(DAY_TYPES).map(([t, d]) => `<button class="chip ${type === t ? 'on' : ''}" data-type="${t}">${d.ico} ${d.label}</button>`).join('')}</div>
+        <h3>What's on today?</h3>
+        <div class="chips">${Object.entries(DAY_TAGS).map(([t, d]) => `<button class="chip ${tags.includes(t) ? 'on' : ''}" data-tag="${t}">${d.ico} ${d.label}</button>`).join('')}</div>
+        <div class="grid2 mt">
+          <label class="field"><span>Up at</span><input type="time" id="ci-wake" value="${wake}"></label>
+          <label class="field"><span>Bed around</span><input type="time" id="ci-sleep" value="${sleep}"></label>
+        </div>
+        <div class="seg" id="ci-late">
+          <button data-late="normal" class="${sleepChoice() === 'normal' ? 'on' : ''}">Usual</button>
+          <button data-late="late" class="${sleepChoice() === 'late' ? 'on' : ''}">Late (+2h)</button>
+          <button data-late="vlate" class="${sleepChoice() === 'vlate' ? 'on' : ''}">Very late (+4h)</button>
+        </div>
+        ${wdChips()}
+        ${phase(k) === 'taper' ? '<p class="small muted mt">Your usual week is already built into the plan. Anything bigger than usual is paid back over the next 6 days, so the week still goes down.</p>' : ''}
+        ${inQuit && risky() ? '<p class="small muted mt">High-risk day. Decide now what you\'ll do when it hits (see your if-then plans) and keep the craving timer handy.</p>' : ''}
+        <label class="row mt"><input type="checkbox" id="ci-usual" ${makeUsual ? 'checked' : ''}><span class="small">Make this my usual ${dayName}</span></label>
+        <button class="btn primary block mt" data-x="save">Save</button>`;
+      body.querySelectorAll('[data-type]').forEach((b) => b.onclick = () => {
+        type = b.dataset.type;
+        body.querySelectorAll('[data-type]').forEach((x) => x.classList.toggle('on', x.dataset.type === type));
+      });
+      body.querySelectorAll('[data-tag]').forEach((b) => b.onclick = () => {
+        const t = b.dataset.tag;
+        tags = tags.includes(t) ? tags.filter((x) => x !== t) : [...tags, t];
+        b.classList.toggle('on', tags.includes(t));
+      });
+      body.querySelectorAll('[data-late]').forEach((b) => b.onclick = () => {
+        sleep = b.dataset.late === 'late' ? lateOf(120) : b.dataset.late === 'vlate' ? lateOf(240) : tpl.sleep;
+        $('#ci-sleep', body).value = sleep;
+        body.querySelectorAll('[data-late]').forEach((x) => x.classList.toggle('on', x.dataset.late === sleepChoice()));
+      });
+      $('#ci-wake', body).onchange = (e) => { wake = e.target.value || wake; };
+      $('#ci-sleep', body).onchange = (e) => {
+        // Update in place: redrawing would close the iOS time wheel mid-scroll.
+        sleep = e.target.value || sleep;
+        body.querySelectorAll('[data-late]').forEach((x) => x.classList.toggle('on', x.dataset.late === sleepChoice()));
+      };
+      $('#ci-usual', body).onchange = (e) => { makeUsual = e.target.checked; };
+      $('[data-x=save]', body).onclick = () => {
+        S.days[k] = { type, wake, sleep, tags, wd, checked: true };
+        if (makeUsual) S.settings.week[dow] = { kind: type, wake, sleep, tags: [...tags] };
+        save(); closeSheet();
+        if (makeUsual) toast(`Saved as your usual ${dayName}`);
+      };
+    }
+    body.querySelectorAll('[data-wd]').forEach((b) => b.onclick = () => {
+      wd = wd === b.dataset.wd ? undefined : b.dataset.wd;
+      body.querySelectorAll('[data-wd]').forEach((x) => x.classList.toggle('on', x.dataset.wd === wd));
     });
-    body.querySelectorAll('[data-late]').forEach((b) => b.onclick = () => {
-      sleep = b.dataset.late === 'late' ? lateOf(120) : b.dataset.late === 'vlate' ? lateOf(240) : baseSleep();
-      draw();
-    });
-    body.querySelectorAll('[data-mood]').forEach((b) => b.onclick = () => { mood = mood === b.dataset.mood ? undefined : b.dataset.mood; draw(); });
-    body.querySelectorAll('[data-wd]').forEach((b) => b.onclick = () => { wd = wd === b.dataset.wd ? undefined : b.dataset.wd; draw(); });
-    $('#ci-wake', body).onchange = (e) => { wake = e.target.value || wake; };
-    $('#ci-sleep', body).onchange = (e) => {
-      // Update in place: redrawing would close the iOS time wheel mid-scroll.
-      sleep = e.target.value || sleep;
-      body.querySelectorAll('[data-late]').forEach((x) => x.classList.toggle('on', x.dataset.late === sleepChoice()));
-    };
   }
   draw();
-  $('[data-x=save]', el).onclick = () => {
-    S.days[k] = { type, wake, sleep, mood, wd, checked: true };
-    save();
-    closeSheet();
-  };
 }
 
 // ---------- craving tool ----------
@@ -883,15 +964,18 @@ function viewToday() {
     hero = `<div class="ringwrap">${ring(ref ? m.used / ref : 0, C_SERIES)}<div class="ringcenter"><div class="big num">${round1(m.used)}</div><div class="sub">mg today · ${m.logs.length} pouch${m.logs.length === 1 ? '' : 'es'}</div></div></div>`;
     next = `<div class="next">${m.last ? `Last one <b class="num">${fmtDur(m.now - m.last)}</b> ago` : 'Nothing logged yet today'}${ref ? `<br><span class="small">Your usual ${dt.label.toLowerCase()}: ~${round1(ref)} mg</span>` : ''}</div>`;
   }
+  // Live pace: what today's rate so far adds up to by bedtime.
+  const pc = paceInfo(m);
+  if (pc && m.ph !== 'quit') next += `<p class="center small muted">${pc.perHour} per hour so far · on pace for <b>~${pc.projMg} mg</b> (${pc.projN} pouches) by bedtime${m.budget != null ? (pc.projMg > m.budget ? ` <span class="tag common">over budget</span>` : ` <span class="tag proven">on track</span>`) : ''}</p>`;
   const strengths = [...new Set(S.settings.strengths)].sort((a, b) => a - b).slice(0, 2);
   const logLabel = m.ph === 'quit' ? 'slip' : 'log';
   return `
     <div class="topbar"><span class="title">Last Can</span><div class="row">${goalChip()}</div></div>
     <div class="row spread mt">
-      <button class="chip ${info.checked ? '' : 'on'}" data-a="checkin">${dt.ico} ${dt.label} · ${fmtHM(info.wake)}–${fmtHM(info.sleep)} ✎</button>
+      <button class="chip ${info.checked ? '' : 'on'}" data-a="checkin">${dt.ico}${info.tags.map((t) => DAY_TAGS[t].ico).join('')} ${dt.label} · ${fmtHM(info.wake)}–${fmtHM(info.sleep)} ✎</button>
       <span class="small muted">${phaseLabel(m.ph)}</span>
     </div>
-    ${!info.checked ? `<div class="banner good"><span class="ico">☀️</span><div class="body"><b>Morning check-in.</b> ${m.ph === 'quit' ? '10 seconds: what kind of day it is and how yesterday felt. Flags high-risk days and tracks withdrawal.' : m.ph === 'taper' ? '10 seconds: what kind of day and how late you\'ll be up. It sets today\'s budget and pacing.' : '10 seconds: what kind of day and how late you\'ll be up. It teaches the app your workday vs. day-off pattern.'}<div class="act"><button class="btn sm primary" data-a="checkin">Check in</button></div></div></div>` : ''}
+    ${!info.checked ? `<div class="banner good"><span class="ico">☀️</span><div class="body"><b>Morning check-in.</b> ${m.ph === 'quit' ? '10 seconds: what kind of day it is and how yesterday felt. Flags high-risk days and tracks withdrawal.' : m.ph === 'taper' ? 'One tap if it\'s a usual day, or say what\'s different. It sets today\'s budget and pacing.' : 'One tap if it\'s a usual day, or say what\'s different (stressful, drinking, late night…). It teaches the app what each kind of day does to your use.'}<div class="act"><button class="btn sm primary" data-a="checkin">Check in</button></div></div></div>` : ''}
     ${bannerHTML(banners(m))}
     ${hero}
     ${next}
@@ -922,8 +1006,20 @@ function phaseLabel(ph) {
   return S.plan ? 'Baseline · plan ready' : 'Baseline';
 }
 
+// Today's rate since waking, projected to bedtime. Needs at least an hour awake and one pouch.
+function paceInfo(m) {
+  if (!m.logs.length) return null;
+  const awakeH = (m.now - m.wake) / 3600e3;
+  const leftH = Math.max(0, (m.sleep - m.now) / 3600e3);
+  if (awakeH < 1) return null;
+  const rate = m.logs.length / awakeH;
+  const mgPer = m.used / m.logs.length;
+  const projN = Math.round(m.logs.length + rate * leftH);
+  return { perHour: round1(rate), projN, projMg: Math.round(projN * mgPer) };
+}
+
 function logRow(l) {
-  return `<li data-a="editlog" data-id="${l.id}"><span class="t">${fmtLogTime(l)}</span><span class="grow"><b>${l.mg} mg</b>${l.trigger ? ` <span class="muted small">· ${esc(l.trigger)}</span>` : ''}</span>${l.lapse ? '<span class="tag common">slip</span>' : ''}${l.early ? `<span class="tag">${l.early}m early</span>` : ''}<span class="faint">›</span></li>`;
+  return `<li data-a="editlog" data-id="${l.id}"><span class="t">${fmtLogTime(l)}</span><span class="grow"><b>${l.mg} mg</b>${l.trigger ? ` <span class="muted small">· ${esc(l.trigger)}</span>` : ''}</span>${l.est ? '<span class="tag">est.</span>' : ''}${l.lapse ? '<span class="tag common">slip</span>' : ''}${l.early ? `<span class="tag">${l.early}m early</span>` : ''}<span class="faint">›</span></li>`;
 }
 
 function withdrawalCard(q) {
@@ -965,7 +1061,7 @@ function viewHistory() {
       const b = budgetFor(k);
       return `<div class="card tight">
         <div class="day-head"><span class="grow">${esc(labelDay(k))}</span>
-          <button class="chip small" data-a="editday" data-k="${k}">${DAY_TYPES[info.type].ico} ${DAY_TYPES[info.type].label}</button></div>
+          <button class="chip small" data-a="editday" data-k="${k}">${DAY_TYPES[info.type].ico}${info.tags.map((t) => DAY_TAGS[t].ico).join('')} ${DAY_TYPES[info.type].label}</button></div>
         <div class="small muted num mt">${ls.length} pouch${ls.length === 1 ? '' : 'es'} · ${round1(mg)} mg${b != null ? ` / ${b} mg budget ${mg > b ? '<span class="tag common">over</span>' : '<span class="tag proven">on plan</span>'}` : ''}</div>
         ${ls.length ? `<ul class="list">${ls.map(logRow).join('')}</ul>` : ''}
       </div>`;
@@ -983,7 +1079,8 @@ function dailySeries(n) {
     const k = addDays(t, -i);
     if (k < first) continue;
     const ls = m.get(k) || [];
-    out.push({ k, mg: sum(ls.map((l) => l.mg)), n: ls.length, budget: budgetFor(k), type: dayInfo(k).type });
+    const di = dayInfo(k);
+    out.push({ k, mg: sum(ls.map((l) => l.mg)), n: ls.length, budget: budgetFor(k), type: di.type, tags: di.tags });
   }
   return out;
 }
@@ -1095,6 +1192,14 @@ function viewInsights() {
       <details class="mt"><summary class="small muted">Show as table</summary>
         <ul class="list small">${[...series].reverse().map((d) => `<li><span class="grow">${esc(labelDay(d.k))} · ${DAY_TYPES[d.type].label}</span><span class="num">${round1(d.mg)} mg${d.budget != null ? ` / ${d.budget}` : ''}</span></li>`).join('')}</ul></details>
     </div>
+    ${(() => {
+      const bl = computeBaseline();
+      if (bl.days < 2) return '';
+      const kinds = Object.keys(DAY_TYPES).filter((ty) => bl.byType[ty] && bl.byType[ty].n);
+      return `<div class="card"><h2>Your days</h2>
+        <ul class="list small">${kinds.map((ty) => `<li><span class="grow">${DAY_TYPES[ty].ico} ${DAY_TYPES[ty].label}s</span><span class="num">${round1(bl.byType[ty].mg)} mg avg</span><span class="faint tiny" style="width:42px;text-align:right">${bl.byType[ty].n}d</span></li>`).join('')}</ul>
+        ${tagEffects(bl)}</div>`;
+    })()}
     <div class="card"><h2>When you reach for one</h2>${hourChart(n)}</div>
     <div class="card"><h2>Triggers</h2>${trigE.length ? barRows(trigE, logs.length) : '<p class="small muted">Tag pouches with a trigger after logging to see this.</p>'}
       ${trigE.length && !S.ifthen.some((p) => p.trigger === trigE[0][0]) ? `<div class="banner mt"><span class="ico">🧭</span><div class="body">Your top trigger is <b>${esc(trigE[0][0])}</b> and it has no if-then plan yet.<div class="act"><button class="btn sm primary" data-a="addplan" data-trig="${esc(trigE[0][0])}">Make one</button></div></div></div>` : ''}</div>
@@ -1125,7 +1230,7 @@ function draftPlan(d) {
   else quitDate = d.quitDate;
   const base = baseFromBaseline(d.baseline, parseFloat(d.manualMg) || null);
   const ppd = d.baseline.days >= 3 ? d.baseline.pouchesAll : (base.work / avgPouchMg());
-  return { start, quitDate, method: d.method, base, pouchesPerDay: round1(ppd), created: Date.now() };
+  return { start, quitDate, method: d.method, base, tagMult: learnTagMult(d.baseline, base), pouchesPerDay: round1(ppd), created: Date.now() };
 }
 
 function viewPlan() {
@@ -1138,8 +1243,9 @@ function viewPlan() {
       <div class="card">
         <h2>Where you are</h2>
         <p>${b.days ? `<b>${b.days}</b> day${b.days === 1 ? '' : 's'} of baseline logged. Average <b>${round1(b.mgAll)} mg</b> / ${round1(b.pouchesAll)} pouches a day${b.days >= 4 ? `; a typical day runs <b>${Math.round(b.lo)}–${Math.round(b.hi)} mg</b>` : ''}.` : 'No baseline data yet. Log normally for a week first.'}${b.skipped ? ` <span class="small muted">(${b.skipped} unlogged day${b.skipped === 1 ? '' : 's'} left out.)</span>` : ''}</p>
-        ${b.days ? `<div class="stats mt">${['work', 'off', 'event'].map((ty) => { const x = b.byType[ty]; return `<div class="stat"><div class="v">${x && x.n ? round1(x.mg) : '-'}</div><div class="l">${DAY_TYPES[ty].label} mg (${x ? x.n : 0}d)${x && x.n >= 3 ? `<br>${Math.round(x.lo)}–${Math.round(x.hi)}` : ''}</div></div>`; }).join('')}</div>
-        <p class="tiny faint mt">Your use swings day to day, and that's normal. Each day type gets its own budget, long days get a bit more, and a weekly flex covers rough days.</p>` : ''}
+        ${b.days ? `<div class="stats mt">${Object.keys(DAY_TYPES).map((ty) => { const x = b.byType[ty]; return `<div class="stat"><div class="v">${x && x.n ? round1(x.mg) : '-'}</div><div class="l">${DAY_TYPES[ty].label} mg (${x ? x.n : 0}d)${x && x.n >= 3 ? `<br>${Math.round(x.lo)}–${Math.round(x.hi)}` : ''}</div></div>`; }).join('')}</div>
+        ${tagEffects(b)}
+        <p class="tiny faint mt">Your use swings day to day, and that's normal. Each kind of day gets its own budget, your usual week (game night included) is built into the plan, and a weekly flex covers rough days.</p>` : ''}
         <p class="small muted mt">The research says: <b>the quit date is the thing that matters.</b> Cutting down first works about as well as stopping outright, <i>if</i> you actually reach quit day. Most people who fail at a gradual taper drift off before quit day. So the taper here is short and the date is the anchor.</p>
         <button class="btn primary block mt" data-a="build" ${b.days < 1 ? '' : ''}>${b.days >= 7 ? 'Build my plan' : `Build a plan anyway${b.days ? '' : ' (enter your usual amount)'}`}</button>
       </div>`;
@@ -1154,7 +1260,8 @@ function viewPlan() {
         <div class="stat"><div class="v">${ph === 'taper' ? budgetFor(t) : ph === 'quit' ? 0 : '-'}</div><div class="l">today's mg</div></div>
       </div>
       ${planPreview(p)}
-      <p class="tiny faint">Baseline per day: workday ${p.base.work} mg · day off ${p.base.off} mg · event ${p.base.event} mg. Quit date moves used: ${S.meta.quitMoves || 0}/1.</p>
+      <p class="tiny faint">Starting point: workday ${p.base.work} mg · day off ${p.base.off} mg · travel ${p.base.travel ?? p.base.off} mg. Quit date moves used: ${S.meta.quitMoves || 0}/1.</p>
+      ${tagEffects(b)}
       <div class="grid2 mt"><button class="btn" data-a="build">Rebuild</button><button class="btn danger" data-a="delplan">Delete plan</button></div>
     </div>`;
   }
@@ -1175,16 +1282,26 @@ function viewPlan() {
 function planPreview(p) {
   const days = diffDays(p.start, p.quitDate);
   if (p.method === 'date') return `<p class="small muted mt">Prep days until quit day: stay at or under your usual amount, build if-then plans, line up support. Then stop.</p>`;
+  // Day by day from your usual week (a check-in can still change any given day).
   const rows = [];
-  for (let i = 0; i < days; i += Math.max(1, Math.floor(days / 6))) {
+  for (let i = 0; i < Math.min(days, 56); i++) {
     const k = addDays(p.start, i);
-    rows.push([k, budgetFor(k, p, 'work'), budgetFor(k, p, 'off'), firstDelayMin(k, p)]);
+    const tp = templateFor(k);
+    rows.push(`<li><span class="grow">${keyToDate(k).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} <span class="faint">${DAY_TYPES[tp.type].ico}${tp.tags.map((t) => DAY_TAGS[t].ico).join('')}</span></span><span style="width:64px" class="num">${budgetFor(k, p, 'template')} mg</span><span style="width:64px" class="num faint">+${firstDelayMin(k, p)}m</span></li>`);
   }
-  return `<ul class="list small mt">
-    <li class="muted"><span class="grow">Day</span><span style="width:70px">Workday</span><span style="width:70px">Day off</span><span style="width:70px">1st pouch</span></li>
-    ${rows.map(([k, w, o, fd]) => `<li><span class="grow">${shortDate(k)}</span><span style="width:70px" class="num">${w} mg</span><span style="width:70px" class="num">${o} mg</span><span style="width:70px" class="num">+${fd}m</span></li>`).join('')}
-    <li><span class="grow"><b>${shortDate(p.quitDate)}</b></span><span style="width:210px"><b>Quit day: 0</b></span></li>
-  </ul>`;
+  return `<details class="mt" ${days <= 14 ? 'open' : ''}><summary class="small muted">Day-by-day budget (from your usual week)</summary><ul class="list small">
+    <li class="muted"><span class="grow">Day</span><span style="width:64px">Budget</span><span style="width:64px">1st pouch</span></li>
+    ${rows.join('')}
+    <li><span class="grow"><b>${shortDate(p.quitDate)}</b></span><span style="width:128px"><b>Quit day: 0</b></span></li>
+  </ul></details>`;
+}
+// "What moves your use": how much each activity changed your days, from your own logs.
+function tagEffects(b) {
+  const learned = learnTagMult(b, baseFromBaseline(b));
+  const rows = Object.keys(DAY_TAGS).filter((t) => b.byTag[t] && b.byTag[t].n >= 2)
+    .map((t) => [t, learned[t], b.byTag[t].n]).sort((x, y) => y[1] - x[1]);
+  if (!rows.length) return '<p class="tiny faint mt">Tag your days in the check-in (Drinking, Gaming, Stressful…) and the app learns how much each one moves your use.</p>';
+  return `<h3>What moves your use</h3><ul class="list small">${rows.map(([t, m, n]) => `<li><span class="grow">${DAY_TAGS[t].ico} ${DAY_TAGS[t].label} days</span><span class="num">${m >= 1 ? '+' : ''}${Math.round((m - 1) * 100)}%</span><span class="faint tiny" style="width:42px;text-align:right">${n}d</span></li>`).join('')}</ul>`;
 }
 
 function planBuilder() {
@@ -1238,6 +1355,31 @@ function ifThenSheet(trigger) {
   };
 }
 
+// ----- Usual-week editor (onboarding + settings) -----
+let weekDraft = null;
+const weekSummary = (w) => `${DAY_TYPES[w.kind].ico} ${fmtHM(w.wake)}–${fmtHM(w.sleep)}${w.tags.length ? ' · ' + w.tags.map((t) => DAY_TAGS[t].ico).join('') : ''}`;
+function refreshWeekSummary(d) {
+  const el = document.querySelector(`.wk [data-sum="${d}"]`);
+  if (el) el.textContent = weekSummary(weekDraft[d]);
+}
+function weekEditor(keepDraft = false) {
+  if (!keepDraft || !weekDraft) weekDraft = S.settings.week.map((w) => ({ ...w, tags: [...w.tags] }));
+  return `<div class="wk">${WEEK_ORDER.map((d) => {
+    const w = weekDraft[d];
+    return `<details class="card tight" data-d="${d}" style="margin:8px 0">
+      <summary class="row spread"><b>${DAY_NAMES[d]}</b><span class="small muted" data-sum="${d}">${weekSummary(w)}</span></summary>
+      <div class="chips mt">${['work', 'off'].map((k) => `<button class="chip ${w.kind === k ? 'on' : ''}" data-a="wkkind" data-d="${d}" data-k="${k}">${DAY_TYPES[k].ico} ${DAY_TYPES[k].label}</button>`).join('')}</div>
+      <div class="grid2 mt">
+        <label class="field"><span>Usually up</span><input type="time" data-wk-d="${d}" data-wk-f="wake" value="${w.wake}"></label>
+        <label class="field"><span>Usually in bed</span><input type="time" data-wk-d="${d}" data-wk-f="sleep" value="${w.sleep}"></label>
+      </div>
+      <div class="small muted">Usually on this day</div>
+      <div class="chips mt">${Object.entries(DAY_TAGS).filter(([t]) => t !== 'sick').map(([t, x]) => `<button class="chip ${w.tags.includes(t) ? 'on' : ''}" data-a="wktag" data-d="${d}" data-t="${t}">${x.ico} ${x.label}</button>`).join('')}</div>
+      ${d === 1 ? '<button class="btn sm mt" data-a="wkcopy" data-d="1">Copy Monday to Tue–Fri</button>' : ''}
+    </details>`;
+  }).join('')}</div>`;
+}
+
 // ----- More -----
 function viewMore() {
   const s = S.settings;
@@ -1255,14 +1397,8 @@ function viewMore() {
       </div>
       <label class="field"><span>Strengths you use (mg, comma-separated; first two get big buttons)</span><input type="text" id="s-str" value="${esc(s.strengths.join(', '))}"></label>
       <label class="field"><span>Away / traveling until (days without a check-in count as Travel, not workdays)</span><input type="date" id="s-away" value="${esc(s.awayUntil || '')}"></label>
-      <h3>Workdays</h3>
-      <div class="chips" id="s-wd">${[1, 2, 3, 4, 5, 6, 0].map((d) => `<button class="chip ${s.workDays.includes(d) ? 'on' : ''}" data-a="wdtoggle" data-d="${d}">${WEEKDAYS[d]}</button>`).join('')}</div>
-      <div class="grid2 mt">
-        <label class="field"><span>Workday: up</span><input type="time" id="s-ww" value="${s.wake.work}"></label>
-        <label class="field"><span>Workday: bed</span><input type="time" id="s-sw" value="${s.sleep.work}"></label>
-        <label class="field"><span>Day off: up</span><input type="time" id="s-wo" value="${s.wake.off}"></label>
-        <label class="field"><span>Day off: bed</span><input type="time" id="s-so" value="${s.sleep.off}"></label>
-      </div>
+      <h3>Your usual week</h3>
+      ${weekEditor()}
       <label class="field"><span>A "day" rolls over at (pouches before this count toward the previous night)</span>
         <select id="s-roll">${[0, 1, 2, 3, 4, 5, 6].map((h) => `<option value="${h}" ${s.rollover === h ? 'selected' : ''}>${fmtHM(pad(h) + ':00')}</option>`).join('')}</select></label>
       <button class="btn primary block" data-a="savesettings">Save settings</button>
@@ -1347,12 +1483,15 @@ function viewOnboarding() {
       <p class="small muted">All optional. You can change these anytime in More.</p>
       <label class="field"><span>Price per can ($), for money stats</span><input type="number" inputmode="decimal" step="0.01" id="o-price" placeholder="e.g. 6.49"></label>
       <label class="field"><span>Pouches per can</span><input type="number" inputmode="numeric" id="o-ppc" value="${s.pouchesPerCan}"></label>
+      <h3>So far today</h3>
+      <p class="small muted">How many have you had since you woke up? A rough count is fine. It becomes day one of your baseline and gives you a live pace.</p>
       <div class="grid2">
-        <label class="field"><span>Workday: up</span><input type="time" id="o-ww" value="${s.wake.work}"></label>
-        <label class="field"><span>Workday: bed</span><input type="time" id="o-sw" value="${s.sleep.work}"></label>
-        <label class="field"><span>Day off: up</span><input type="time" id="o-wo" value="${s.wake.off}"></label>
-        <label class="field"><span>Day off: bed</span><input type="time" id="o-so" value="${s.sleep.off}"></label>
+        <label class="field"><span>Pouches today</span><input type="number" inputmode="numeric" min="0" max="60" id="o-today-n" placeholder="e.g. 4"></label>
+        <label class="field"><span>Mostly</span><select id="o-today-mg">${[...new Set(s.strengths)].sort((a, b) => b - a).map((x) => `<option value="${x}">${x} mg</option>`).join('')}</select></label>
       </div>
+      <h3>Your usual week</h3>
+      <p class="small muted">Rough is fine. Tap a day to set when you're usually up, when you go to bed, and what's usually on. Every morning you can still say "today's different."</p>
+      ${weekEditor()}
       <div class="grid2">
         <label class="field"><span>Goal: done by</span><input type="date" id="o-goal"></label>
         <label class="field"><span>Goal label</span><input type="text" id="o-goall" placeholder="e.g. Her birthday"></label>
@@ -1436,7 +1575,7 @@ function doctorSummary() {
   lines.push('');
   lines.push('BASELINE (before any taper)');
   lines.push(`  Average: ${round1(b.mgAll)} mg/day, ${round1(b.pouchesAll)} pouches/day over ${b.days} days`);
-  for (const ty of ['work', 'off', 'travel', 'event']) if (b.byType[ty] && b.byType[ty].n) lines.push(`  ${DAY_TYPES[ty].label}: ${round1(b.byType[ty].mg)} mg/day (${b.byType[ty].n} days)`);
+  for (const ty of Object.keys(DAY_TYPES)) if (b.byType[ty] && b.byType[ty].n) lines.push(`  ${DAY_TYPES[ty].label}: ${round1(b.byType[ty].mg)} mg/day (${b.byType[ty].n} days)`);
   if (b.firstGapMin != null) lines.push(`  Time from waking to first pouch (median): ${b.firstGapMin} min`);
   const str = {};
   S.logs.forEach((l) => { str[l.mg] = (str[l.mg] || 0) + 1; });
@@ -1445,10 +1584,11 @@ function doctorSummary() {
   S.logs.forEach((l) => { if (l.trigger) tr[l.trigger] = (tr[l.trigger] || 0) + 1; });
   const te = Object.entries(tr).sort((a, b2) => b2[1] - a[1]).slice(0, 5);
   if (te.length) lines.push(`  Top triggers: ${te.map(([k, v]) => `${k} (${v})`).join(', ')}`);
+  for (const tg in b.byTag) if (b.byTag[tg].n >= 2) lines.push(`  ${DAY_TAGS[tg].label} days: ${round1(b.byTag[tg].mg)} mg/day (${b.byTag[tg].n} days)`);
   const last7 = dailySeries(7);
   lines.push('');
   lines.push(`LAST 7 DAYS: ${round1(avg(last7.map((d) => d.mg)))} mg/day avg`);
-  last7.forEach((d) => lines.push(`  ${shortDate(d.k)} ${DAY_TYPES[d.type].label}: ${round1(d.mg)} mg, ${d.n} pouches${d.budget != null ? ` (budget ${d.budget})` : ''}`));
+  last7.forEach((d) => lines.push(`  ${shortDate(d.k)} ${DAY_TYPES[d.type].label}${d.tags.length ? ' (' + d.tags.map((t) => DAY_TAGS[t].label).join(', ') + ')' : ''}: ${round1(d.mg)} mg, ${d.n} pouches${d.budget != null ? ` (budget ${d.budget})` : ''}`));
   const cr = S.cravings;
   if (cr.length) {
     const passed = cr.filter((c) => c.outcome === 'passed');
@@ -1482,7 +1622,7 @@ const actions = {
   reload() { location.reload(); },
   rawcopy() { textSheet('Your raw data', localStorage.getItem(KEY) || '', 'Save this text somewhere safe (Notes, Files). It can be restored later.'); },
   addpast(el) { const t = keyToDate(el.dataset.k); t.setHours(12, 0, 0, 0); customLogSheet(t.getTime()); },
-  markfree(el) { const k = el.dataset.k; const i = dayInfo(k); S.days[k] = { type: i.type, wake: i.wake, sleep: i.sleep, checked: true }; save(); render(); toast('Marked pouch-free. Nice.'); },
+  markfree(el) { const k = el.dataset.k; const i = dayInfo(k); S.days[k] = { type: i.type, wake: i.wake, sleep: i.sleep, tags: i.tags, checked: true }; save(); render(); toast('Marked pouch-free. Nice.'); },
   craving() { cravingSheet(); },
   checkin() { checkinSheet(); },
   editday(el) { checkinSheet(el.dataset.k); },
@@ -1517,7 +1657,27 @@ const actions = {
   addplan(el) { ifThenSheet(el.dataset.trig); },
   delifthen(el) { S.ifthen = S.ifthen.filter((x) => x.id !== el.dataset.id); save(); render(); },
   savenotes() { S.notes = val('notes'); save(); toast('Notes saved'); },
-  wdtoggle(el) { el.classList.toggle('on'); },
+  wktag(el) {
+    const w = weekDraft[Number(el.dataset.d)], t = el.dataset.t;
+    w.tags = w.tags.includes(t) ? w.tags.filter((x) => x !== t) : [...w.tags, t];
+    el.classList.toggle('on', w.tags.includes(t));
+    refreshWeekSummary(Number(el.dataset.d));
+  },
+  wkkind(el) {
+    const d = Number(el.dataset.d);
+    weekDraft[d].kind = el.dataset.k;
+    document.querySelectorAll(`[data-a=wkkind][data-d="${d}"]`).forEach((x) => x.classList.toggle('on', x.dataset.k === el.dataset.k));
+    refreshWeekSummary(d);
+  },
+  wkcopy(el) {
+    const from = Number(el.dataset.d);
+    for (const d of [1, 2, 3, 4, 5]) if (d !== from) weekDraft[d] = { ...weekDraft[from], tags: [...weekDraft[from].tags] };
+    const open = [...document.querySelectorAll('.wk details[open]')].map((x) => x.dataset.d);
+    const host = el.closest('.wk');
+    host.outerHTML = weekEditor(true);
+    open.forEach((d) => { const x = document.querySelector(`.wk details[data-d="${d}"]`); if (x) x.open = true; });
+    toast(`Copied ${DAY_NAMES[from]} to the other weekdays`);
+  },
   savesettings() {
     const s = S.settings;
     s.why = val('s-why').trim();
@@ -1528,9 +1688,7 @@ const actions = {
     const ppc = parseInt(val('s-ppc'), 10);
     s.pouchesPerCan = ppc > 0 ? ppc : 15;
     s.strengths = parseStrengths(val('s-str'));
-    s.workDays = [...document.querySelectorAll('#s-wd .chip.on')].map((b) => Number(b.dataset.d));
-    s.wake.work = val('s-ww') || s.wake.work; s.sleep.work = val('s-sw') || s.sleep.work;
-    s.wake.off = val('s-wo') || s.wake.off; s.sleep.off = val('s-so') || s.sleep.off;
+    if (weekDraft) s.week = weekDraft.map((w) => ({ ...w, tags: [...w.tags] }));
     s.rollover = Number(val('s-roll'));
     const away = val('s-away');
     if (away !== (s.awayUntil || '')) {
@@ -1590,13 +1748,25 @@ const actions = {
     s.pricePerCan = price > 0 ? price : null;
     const ppc = parseInt(val('o-ppc'), 10);
     s.pouchesPerCan = ppc > 0 ? ppc : 15;
-    s.wake.work = val('o-ww') || s.wake.work; s.sleep.work = val('o-sw') || s.sleep.work;
-    s.wake.off = val('o-wo') || s.wake.off; s.sleep.off = val('o-so') || s.sleep.off;
+    if (weekDraft) s.week = weekDraft.map((w) => ({ ...w, tags: [...w.tags] }));
     s.goalDate = val('o-goal');
     s.goalLabel = val('o-goall').trim();
     s.why = val('o-why').trim();
     s.onboarded = true;
     S.meta.created = Date.now();
+    // "So far today": spread the count evenly between this morning's usual wake time
+    // and now, marked as estimates, so today counts as baseline day one.
+    const n = clamp(parseInt(val('o-today-n'), 10) || 0, 0, 60);
+    if (n > 0) {
+      const mg = parseFloat(val('o-today-mg')) || Math.max(...s.strengths);
+      const now = Date.now();
+      let from = wakeSleep(todayKey()).wake;
+      if (!(from < now - 10 * 60000)) from = now - n * 45 * 60000;
+      for (let i = 0; i < n; i++) {
+        const t = Math.round(from + ((i + 0.5) * (now - from)) / n);
+        S.logs.push({ id: uid(), t, o: tzo(t), mg, est: true });
+      }
+    }
     save();
     tab = 'today';
     render();
@@ -1636,6 +1806,11 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('change', (e) => {
   if (e.target.id === 'pb-date') { captureDraftInputs(); render(); }
+  if (e.target.dataset && e.target.dataset.wkD != null && weekDraft) {
+    const d = Number(e.target.dataset.wkD);
+    if (e.target.value) weekDraft[d][e.target.dataset.wkF] = e.target.value;
+    refreshWeekSummary(d);
+  }
   if (e.target.id === 'notes') { S.notes = e.target.value; save(); }
 });
 

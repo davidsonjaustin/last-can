@@ -1,6 +1,6 @@
 // Last Can service worker: precache everything, serve cache-first, work fully offline.
 // Bump VERSION on every deploy so phones pick up the new files.
-const VERSION = 'lastcan-v2';
+const VERSION = 'lastcan-v3';
 const FILES = [
   './',
   './index.html',
