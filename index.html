@@ -16,12 +16,30 @@
   <link rel="apple-touch-icon" href="icons/icon-180.png">
   <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body style="background:#0b0d11">
   <div id="app" aria-live="polite"></div>
   <nav id="tabs" class="tabs" hidden></nav>
   <div id="sheet-root"></div>
   <div id="toast-root"></div>
   <noscript>Last Can needs JavaScript turned on.</noscript>
   <script src="app.js"></script>
+  <script>
+    // Safety net: if the app hasn't drawn anything after a few seconds, offer a repair
+    // that clears the saved offline files (your logs and settings are kept).
+    setTimeout(function () {
+      var app = document.getElementById('app');
+      if (!app || app.children.length) return;
+      app.innerHTML = '<div style="padding:48px 24px;font:16px -apple-system,system-ui,sans-serif;color:#e8ecf1">' +
+        '<h2 style="margin:0 0 8px">Last Can didn\'t load</h2>' +
+        '<p style="color:#9aa4b2">Tap repair to refresh the app files. Your logs and settings stay on this phone.</p>' +
+        '<button id="lc-repair" style="margin-top:12px;padding:14px 20px;border-radius:12px;border:0;background:#2fae8c;color:#06110d;font:600 16px -apple-system,system-ui,sans-serif">Repair and reload</button></div>';
+      document.getElementById('lc-repair').onclick = function () {
+        var jobs = [];
+        if (navigator.serviceWorker) jobs.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); }));
+        if (window.caches) jobs.push(caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); }));
+        Promise.all(jobs).then(function () { location.reload(); }, function () { location.reload(); });
+      };
+    }, 5000);
+  </script>
 </body>
 </html>

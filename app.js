@@ -1889,7 +1889,14 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   let hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController) { hadController = true; return; } // first install, not an update
-    if (applyingUpdate || !S || !S.settings.onboarded || (!sheetOpen && !typing())) { location.reload(); return; }
+    if (applyingUpdate || !S || !S.settings.onboarded || (!sheetOpen && !typing())) {
+      // Never reload twice in a row: a reload loop looks like a blank screen.
+      let last = 0; try { last = +sessionStorage.getItem('lastcan.reloadAt') || 0; } catch (e) {}
+      if (Date.now() - last > 15000) {
+        try { sessionStorage.setItem('lastcan.reloadAt', String(Date.now())); } catch (e) {}
+        location.reload(); return;
+      }
+    }
     waitingSW = swReg; render();
   });
 }
