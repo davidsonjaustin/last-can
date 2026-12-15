@@ -210,6 +210,14 @@ const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const round1 = (x) => Math.round(x * 10) / 10;
 const money = (x) => '$' + (Math.round(x * 100) / 100).toFixed(2);
 const pricePerPouch = () => (S.settings.pricePerCan && S.settings.pouchesPerCan) ? S.settings.pricePerCan / S.settings.pouchesPerCan : null;
+// One line that shows what the price settings work out to, so a typo is obvious.
+function priceNote(price, ppc) {
+  price = parseFloat(price); ppc = parseInt(ppc, 10) || 15;
+  if (!(price > 0)) return 'Leave blank to skip money stats.';
+  const per = price / ppc;
+  const base = `${money(price)} a can ÷ ${ppc} pouches = <b>${money(per)} a pouch</b>.`;
+  return per > 2 ? base + ' <span style="color:#e76624">That looks high. Enter the price of one can, not a roll or a carton.</span>' : base;
+}
 const isStandalone = () => window.navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
 const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
@@ -1217,12 +1225,13 @@ function viewInsights() {
     <div class="card"><h2>Cravings</h2>
       <div class="stats"><div class="stat"><div class="v">${cr.length}</div><div class="l">logged</div></div>
       <div class="stat"><div class="v">${passed.length}</div><div class="l">rode out</div></div>
-      <div class="stat"><div class="v">${crMed == null ? '-' : fmtSec(crMed)}</div><div class="l">typical length</div></div></div>
+      <div class="stat"><div class="v">${crMed == null ? '-' : fmtDur(crMed * 1000)}</div><div class="l">typical length</div></div></div>
       ${early ? `<p class="small muted mt">${early} pouch${early === 1 ? '' : 'es'} taken before the pacing time in this range.</p>` : ''}</div>
     ${ppp ? `<div class="card"><h2>Money</h2><div class="stats">
       <div class="stat"><div class="v">${money(logs.length * ppp)}</div><div class="l">spent (${n}d)</div></div>
       <div class="stat"><div class="v">${money(pDay * ppp * 365)}</div><div class="l">per year at this rate</div></div>
-      <div class="stat"><div class="v">${moneySaved() != null ? money(moneySaved()) : '-'}</div><div class="l">saved since plan</div></div></div></div>` : '<p class="small muted center">Add your price per can in More → Settings to see money stats.</p>'}`;
+      <div class="stat"><div class="v">${moneySaved() != null ? money(moneySaved()) : '-'}</div><div class="l">saved since plan</div></div></div>
+      <p class="tiny muted mt">${priceNote(S.settings.pricePerCan, S.settings.pouchesPerCan)} Change it in More → Settings.</p></div>` : '<p class="small muted center">Add your price per can in More → Settings to see money stats.</p>'}`;
 }
 
 // ----- Plan -----
@@ -1415,6 +1424,7 @@ function viewMore() {
         <label class="field"><span>Price per can ($)</span><input type="number" inputmode="decimal" step="0.01" id="s-price" value="${s.pricePerCan ?? ''}" placeholder="e.g. 6.49"></label>
         <label class="field"><span>Pouches per can</span><input type="number" inputmode="numeric" id="s-ppc" value="${s.pouchesPerCan}"></label>
       </div>
+      <p class="tiny muted" id="price-note" data-p="s-price" data-c="s-ppc">${priceNote(s.pricePerCan, s.pouchesPerCan)}</p>
       <label class="field"><span>Strengths you use (mg, comma-separated; first two get big buttons)</span><input type="text" id="s-str" value="${esc(s.strengths.join(', '))}"></label>
       <div class="grid2">
         <label class="field"><span>Normal day: about how many</span><input type="number" inputmode="numeric" min="0" max="80" id="s-usual-n" value="${s.usual ? s.usual.n : ''}" placeholder="e.g. 10"></label>
@@ -1507,6 +1517,7 @@ function viewOnboarding() {
       <p class="small muted">All optional. You can change these anytime in More.</p>
       <label class="field"><span>Price per can ($), for money stats</span><input type="number" inputmode="decimal" step="0.01" id="o-price" placeholder="e.g. 6.49"></label>
       <label class="field"><span>Pouches per can</span><input type="number" inputmode="numeric" id="o-ppc" value="${s.pouchesPerCan}"></label>
+      <p class="tiny muted" id="price-note" data-p="o-price" data-c="o-ppc">${priceNote(null, s.pouchesPerCan)}</p>
       <h3>On a normal day</h3>
       <p class="small muted">Your best guess. Your logs will show the real number, and the app compares the two.</p>
       <div class="grid2">
@@ -1838,6 +1849,11 @@ document.addEventListener('click', (e) => {
   if (!el) return;
   const fn = actions[el.dataset.a];
   if (fn) { e.preventDefault(); fn(el); }
+});
+document.addEventListener('input', (e) => {
+  if (!/^(s|o)-(price|ppc)$/.test(e.target.id)) return;
+  const note = document.getElementById('price-note');
+  if (note) note.innerHTML = priceNote(val(note.dataset.p), val(note.dataset.c));
 });
 document.addEventListener('change', (e) => {
   if (e.target.id === 'pb-date') { captureDraftInputs(); render(); }

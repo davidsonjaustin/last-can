@@ -4,7 +4,7 @@
 // Written defensively for iOS Safari: every path ends in a real Response, navigations are
 // fetched by URL (Safari can reject re-used navigation requests), and redirected
 // responses are rebuilt before being handed to the page.
-const VERSION = 'lastcan-v7';
+const VERSION = 'lastcan-v8';
 const FILES = [
   './',
   './index.html',
