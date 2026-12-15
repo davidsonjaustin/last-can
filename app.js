@@ -108,6 +108,7 @@ function sanitize(s) {
   set.strengths = Array.isArray(set.strengths) ? set.strengths.map(Number).filter((x) => x > 0 && x <= 50) : [];
   if (!set.strengths.length) set.strengths = [3, 6];
   set.rollover = clamp(Number(set.rollover) || 0, 0, 6);
+  set.pricePerCan = fixPrice(set.pricePerCan);
   const us = set.usual;
   set.usual = isObj(us) && us.n > 0 ? { n: Number(us.n), pm: Math.max(0, Number(us.pm) || 0), mg: Number(us.mg) > 0 ? Number(us.mg) : Math.max(...set.strengths) } : null;
   out.logs = (Array.isArray(s.logs) ? s.logs : []).filter((l) => isObj(l) && l.t > 0 && l.mg > 0)
@@ -209,13 +210,17 @@ const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y)
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const round1 = (x) => Math.round(x * 10) / 10;
 const money = (x) => '$' + (Math.round(x * 100) / 100).toFixed(2);
+// The iPhone number pad makes it easy to drop the decimal point: "649" for $6.49.
+// No can costs $100+, so a whole number that big is read as cents.
+const fixPrice = (x) => { x = Number(x); if (!(x > 0)) return null; return (x >= 100 && Number.isInteger(x)) ? x / 100 : x; };
 const pricePerPouch = () => (S.settings.pricePerCan && S.settings.pouchesPerCan) ? S.settings.pricePerCan / S.settings.pouchesPerCan : null;
 // One line that shows what the price settings work out to, so a typo is obvious.
 function priceNote(price, ppc) {
-  price = parseFloat(price); ppc = parseInt(ppc, 10) || 15;
-  if (!(price > 0)) return 'Leave blank to skip money stats.';
+  const typed = parseFloat(price); price = fixPrice(typed); ppc = parseInt(ppc, 10) || 15;
+  if (!price) return 'Leave blank to skip money stats.';
+  const fixed = price !== typed ? `Reading ${typed} as ${money(price)}. ` : '';
   const per = price / ppc;
-  const base = `${money(price)} a can ÷ ${ppc} pouches = <b>${money(per)} a pouch</b>.`;
+  const base = fixed + `${money(price)} a can ÷ ${ppc} pouches = <b>${money(per)} a pouch</b>.`;
   return per > 2 ? base + ' <span style="color:#e76624">That looks high. Enter the price of one can, not a roll or a carton.</span>' : base;
 }
 const isStandalone = () => window.navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
@@ -1725,7 +1730,7 @@ const actions = {
     s.goalDate = val('s-goal');
     s.goalLabel = val('s-goall').trim();
     const price = parseFloat(val('s-price'));
-    s.pricePerCan = price > 0 ? price : null;
+    s.pricePerCan = fixPrice(price);
     const ppc = parseInt(val('s-ppc'), 10);
     s.pouchesPerCan = ppc > 0 ? ppc : 15;
     s.strengths = parseStrengths(val('s-str'));
@@ -1788,7 +1793,7 @@ const actions = {
   onboard() {
     const s = S.settings;
     const price = parseFloat(val('o-price'));
-    s.pricePerCan = price > 0 ? price : null;
+    s.pricePerCan = fixPrice(price);
     const ppc = parseInt(val('o-ppc'), 10);
     s.pouchesPerCan = ppc > 0 ? ppc : 15;
     if (weekDraft) s.week = weekDraft.map((w) => ({ ...w, tags: [...w.tags] }));
