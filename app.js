@@ -65,9 +65,9 @@ function defaultState() {
       goalLabel: '',
       why: ''
     },
-    logs: [],      // {id, t, mg, trigger?, early?, lapse?}
+    logs: [],      // {id, t, mg, triggers[], early?, lapse?}
     days: {},      // key -> {type, wake, sleep, tags[], wd?, checked}  (a check-in; overrides the usual week)
-    cravings: [],  // {id, start, end, outcome:'passed'|'used', trigger?}
+    cravings: [],  // {id, start, end, outcome:'passed'|'used', triggers[]}
     ifthen: [],    // {id, trigger, action}
     plan: null,    // {start, quitDate, method, base:{work,off,travel}, tagMult:{tag:x}, pouchesPerDay, created}
     notes: '',
@@ -79,6 +79,28 @@ const isObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
 const isHM = (x) => typeof x === 'string' && /^\d{1,2}:\d{2}$/.test(x);
 const isKey = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
 // Coerce anything loaded (including a restored backup) into a shape the app can't crash on.
+// A pouch can have more than one reason. Older saves had a single "trigger".
+function trigList(x) {
+  const a = Array.isArray(x.triggers) ? x.triggers : (x.trigger ? [x.trigger] : []);
+  return [...new Set(a.filter((t) => typeof t === 'string' && t))];
+}
+const trigsOf = (x) => (x && Array.isArray(x.triggers)) ? x.triggers : [];
+function countTriggers(list) {
+  const c = {};
+  list.forEach((x) => trigsOf(x).forEach((t) => { c[t] = (c[t] || 0) + 1; }));
+  return c;
+}
+// Chip row where each tap turns a reason on or off. Calls onChange with the new list.
+function bindTrigChips(el, list, onChange) {
+  el.querySelectorAll('.chips [data-trig]').forEach((b) => b.onclick = () => {
+    const t = b.dataset.trig;
+    const i = list.indexOf(t);
+    if (i >= 0) list.splice(i, 1); else list.push(t);
+    b.classList.toggle('on', i < 0);
+    if (onChange) onChange(list);
+  });
+}
+
 function sanitize(s) {
   const d = defaultState();
   if (!isObj(s)) return d;
@@ -112,8 +134,9 @@ function sanitize(s) {
   const us = set.usual;
   set.usual = isObj(us) && us.n > 0 ? { n: Number(us.n), pm: Math.max(0, Number(us.pm) || 0), mg: Number(us.mg) > 0 ? Number(us.mg) : Math.max(...set.strengths) } : null;
   out.logs = (Array.isArray(s.logs) ? s.logs : []).filter((l) => isObj(l) && l.t > 0 && l.mg > 0)
-    .map((l) => ({ ...l, id: l.id || uid(), o: Number.isFinite(l.o) ? l.o : tzo(l.t) }));
-  out.cravings = (Array.isArray(s.cravings) ? s.cravings : []).filter((c) => isObj(c) && c.start > 0);
+    .map((l) => { const x = { ...l, id: l.id || uid(), o: Number.isFinite(l.o) ? l.o : tzo(l.t), triggers: trigList(l) }; delete x.trigger; return x; });
+  out.cravings = (Array.isArray(s.cravings) ? s.cravings : []).filter((c) => isObj(c) && c.start > 0)
+    .map((c) => { const x = { ...c, triggers: trigList(c) }; delete x.trigger; return x; });
   out.ifthen = (Array.isArray(s.ifthen) ? s.ifthen : []).filter((p) => isObj(p) && p.trigger && p.action);
   out.days = {};
   if (isObj(s.days)) for (const [k, v] of Object.entries(s.days)) {
@@ -424,9 +447,9 @@ function nowSuggestion() {
   const from = Date.now() - 30 * DAY;
   const counts = {};
   for (const l of S.logs) {
-    if (l.t < from || !l.trigger) continue;
+    if (l.t < from || !trigsOf(l).length) continue;
     const dh = Math.abs(logHour(l) - h);
-    if (Math.min(dh, 24 - dh) <= 1) counts[l.trigger] = (counts[l.trigger] || 0) + 1;
+    if (Math.min(dh, 24 - dh) <= 1) trigsOf(l).forEach((t) => { counts[t] = (counts[t] || 0) + 1; });
   }
   const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
   if (!top) return null;
@@ -541,7 +564,7 @@ function confirmSheet(title, body, okLabel, onOk, danger = true) {
 // ---------- logging ----------
 function logPouch(mg, t = Date.now(), opts = {}) {
   const k = dayKey(t);
-  const entry = { id: uid(), t, o: tzo(t), mg: Number(mg) };
+  const entry = { id: uid(), t, o: tzo(t), mg: Number(mg), triggers: [] };
   const ph = phase(k);
   if (ph === 'taper' && !opts.backdated && k === todayKey()) {
     const m = todayModel();
@@ -560,30 +583,27 @@ function logPouch(mg, t = Date.now(), opts = {}) {
   return entry;
 }
 
-function triggerChips(selected) {
-  return `<div class="chips">${TRIGGERS.map((t) => `<button class="chip ${selected === t ? 'on' : ''}" data-trig="${esc(t)}">${esc(t)}</button>`).join('')}</div>`;
+function triggerChips(selected = []) {
+  return `<p class="tiny faint" style="margin:4px 0 6px">Tap all that apply.</p><div class="chips">${TRIGGERS.map((t) => `<button class="chip ${selected.includes(t) ? 'on' : ''}" data-trig="${esc(t)}">${esc(t)}</button>`).join('')}</div>`;
 }
 
 function triggerSheet(entry) {
   const el = openSheet(`<h2>What's going on?</h2><p class="muted small">Optional. Tagging triggers is how the app finds your patterns.</p>
-    ${triggerChips(entry.trigger)}
+    ${triggerChips(trigsOf(entry))}
     <div id="trig-plan"></div>
-    <button class="btn block ghost mt" data-x="skip">Skip</button>`);
-  el.querySelector('[data-x=skip]').onclick = closeSheet;
-  el.querySelectorAll('[data-trig]').forEach((b) => b.onclick = () => {
-    entry.trigger = b.dataset.trig;
+    <button class="btn block ghost mt" data-x="done">Skip</button>`);
+  const done = $('[data-x=done]', el);
+  done.onclick = closeSheet;
+  const list = [...trigsOf(entry)];
+  bindTrigChips(el, list, () => {
+    entry.triggers = [...list];
     const l = S.logs.find((x) => x.id === entry.id);
-    if (l) l.trigger = entry.trigger;
+    if (l) l.triggers = [...list];
     save();
-    const plan = S.ifthen.find((p) => p.trigger === entry.trigger);
-    if (plan) {
-      el.querySelectorAll('[data-trig]').forEach((x) => x.classList.toggle('on', x === b));
-      $('#trig-plan', el).innerHTML = `<div class="banner good mt"><span class="ico">🧭</span><div class="body">Your plan for <b>${esc(plan.trigger)}</b>: ${esc(plan.action)}. Try it next time first.</div></div>
-        <button class="btn primary block mt" data-x="done">Done</button>`;
-      $('[data-x=done]', el).onclick = closeSheet;
-    } else {
-      closeSheet();
-    }
+    const plans = S.ifthen.filter((p) => list.includes(p.trigger));
+    $('#trig-plan', el).innerHTML = plans.map((plan) => `<div class="banner good mt"><span class="ico">🧭</span><div class="body">Your plan for <b>${esc(plan.trigger)}</b>: ${esc(plan.action)}. Try it next time first.</div></div>`).join('');
+    done.textContent = list.length ? 'Done' : 'Skip';
+    done.className = list.length ? 'btn block primary mt' : 'btn block ghost mt';
   });
 }
 
@@ -593,27 +613,24 @@ function lapseSheet(entry) {
     <p>You still have <b>${qs ? qs.total : 0} pouch-free day${qs && qs.total === 1 ? '' : 's'}</b> banked. A slip doesn't erase them.</p>
     <p class="muted small">Honest part: in studies most people who keep slipping drift back to regular use. The next few hours matter. Don't make it "well, today's ruined."</p>
     <h3>What set it off?</h3>
-    ${triggerChips(entry.trigger)}
+    ${triggerChips(trigsOf(entry))}
     <label class="field"><span>If-then plan for next time (optional)</span>
       <input type="text" id="lapse-plan" placeholder="If that happens again, I will…"></label>
     <div class="card tight small">Want backup? <a href="tel:18007848669">Call 1-800-QUIT-NOW</a> (free coaching) or <a href="sms:88709&body=EXPROGRAM">text EXPROGRAM to 88709</a>.</div>
     <button class="btn primary block mt" data-x="done">Back on track</button>
     <button class="btn ghost block" data-x="oops">That was a mis-tap. Remove it.</button>`);
-  let trig = entry.trigger;
+  const trig = [...trigsOf(entry)];
   $('[data-x=oops]', el).onclick = () => {
     S.logs = S.logs.filter((x) => x.id !== entry.id);
     save(); closeSheet();
     toast('Removed. Still pouch-free.');
   };
-  el.querySelectorAll('[data-trig]').forEach((b) => b.onclick = () => {
-    trig = b.dataset.trig;
-    el.querySelectorAll('[data-trig]').forEach((x) => x.classList.toggle('on', x === b));
-  });
+  bindTrigChips(el, trig);
   $('[data-x=done]', el).onclick = () => {
     const l = S.logs.find((x) => x.id === entry.id);
-    if (l && trig) l.trigger = trig;
+    if (l) l.triggers = [...trig];
     const action = $('#lapse-plan', el).value.trim();
-    if (action) S.ifthen.push({ id: uid(), trigger: trig || 'Slip', action });
+    if (action) S.ifthen.push({ id: uid(), trigger: trig[0] || 'Slip', action });
     save();
     closeSheet();
     toast('Logged. Next pouch-free hour starts now.');
@@ -654,13 +671,10 @@ function editLogSheet(id) {
       <label class="field"><span>Strength (mg)</span><input type="number" inputmode="decimal" min="0.5" max="50" step="0.5" id="el-mg" value="${l.mg}"></label>
       <label class="field"><span>When</span><input type="datetime-local" id="el-t" value="${toLocalInput(l.t)}"></label>
     </div>
-    <h3>Trigger</h3>${triggerChips(l.trigger)}
+    <h3>What was going on</h3>${triggerChips(trigsOf(l))}
     <div class="grid2 mt2"><button class="btn danger" data-x="del">Delete</button><button class="btn primary" data-x="save">Save</button></div>`);
-  let trig = l.trigger;
-  el.querySelectorAll('[data-trig]').forEach((b) => b.onclick = () => {
-    trig = trig === b.dataset.trig ? undefined : b.dataset.trig;
-    el.querySelectorAll('[data-trig]').forEach((x) => x.classList.toggle('on', x.dataset.trig === trig));
-  });
+  const trig = [...trigsOf(l)];
+  bindTrigChips(el, trig);
   $('[data-x=del]', el).onclick = () => {
     const copy = { ...l };
     S.logs = S.logs.filter((x) => x.id !== id); save(); closeSheet();
@@ -672,7 +686,7 @@ function editLogSheet(id) {
     if (!(mg > 0) || !(t > 0)) { toast('Check the strength and time'); return; }
     if (t > Date.now() + 60000) { toast("Can't set a time in the future"); return; }
     if (t !== l.t) l.o = tzo(t);
-    l.mg = mg; l.t = t; l.trigger = trig;
+    l.mg = mg; l.t = t; l.triggers = [...trig];
     save(); closeSheet();
   };
 }
@@ -768,7 +782,7 @@ function cravingSheet() {
   const start = Date.now();
   const mine = S.cravings.filter((c) => c.outcome === 'passed' && c.end);
   const typical = mine.length >= 3 ? median(mine.map((c) => (c.end - c.start) / 1000)) : null;
-  let trig;
+  const trig = [];
   const el = openSheet(`
     <div class="row spread"><span class="title muted small">CRAVING</span><button class="btn sm ghost" data-x="cancel">Close</button></div>
     <div class="crave-timer" id="cr-t">0:00</div>
@@ -804,19 +818,16 @@ function cravingSheet() {
   step();
   const prevClose = closeSheet._onClose;
   closeSheet._onClose = () => { clearTimeout(bt); if (prevClose) prevClose(); };
-  el.querySelectorAll('[data-trig]').forEach((b) => b.onclick = () => {
-    trig = trig === b.dataset.trig ? undefined : b.dataset.trig;
-    el.querySelectorAll('[data-trig]').forEach((x) => x.classList.toggle('on', x.dataset.trig === trig));
-  });
+  bindTrigChips(el, trig);
   $('[data-x=cancel]', el).onclick = closeSheet;
   $('[data-x=passed]', el).onclick = () => {
     const end = Date.now();
-    S.cravings.push({ id: uid(), start, end, outcome: 'passed', trigger: trig });
+    S.cravings.push({ id: uid(), start, end, outcome: 'passed', triggers: [...trig] });
     save(); closeSheet();
     toast(`Rode it out in ${fmtSec((end - start) / 1000)}. That's one less. 💪`);
   };
   $('[data-x=used]', el).onclick = () => {
-    S.cravings.push({ id: uid(), start, end: Date.now(), outcome: 'used', trigger: trig });
+    S.cravings.push({ id: uid(), start, end: Date.now(), outcome: 'used', triggers: [...trig] });
     save(); closeSheet();
     strengthPickSheet(trig);
   };
@@ -831,7 +842,7 @@ function strengthPickSheet(trig) {
   el.querySelectorAll('[data-mg]').forEach((b) => b.onclick = () => {
     closeSheet();
     const e = logPouch(Number(b.dataset.mg));
-    if (trig && e) { e.trigger = trig; const l = S.logs.find((x) => x.id === e.id); if (l) l.trigger = trig; save(); }
+    if (trig && trig.length && e) { e.triggers = [...trig]; const l = S.logs.find((x) => x.id === e.id); if (l) l.triggers = [...trig]; save(); }
   });
   $('[data-x=no]', el).onclick = closeSheet;
 }
@@ -1041,7 +1052,7 @@ function paceInfo(m) {
 }
 
 function logRow(l) {
-  return `<li data-a="editlog" data-id="${l.id}"><span class="t">${fmtLogTime(l)}</span><span class="grow"><b>${l.mg} mg</b>${l.trigger ? ` <span class="muted small">· ${esc(l.trigger)}</span>` : ''}</span>${l.est ? '<span class="tag">est.</span>' : ''}${l.lapse ? '<span class="tag common">slip</span>' : ''}${l.early ? `<span class="tag">${l.early}m early</span>` : ''}<span class="faint">›</span></li>`;
+  return `<li data-a="editlog" data-id="${l.id}"><span class="t">${fmtLogTime(l)}</span><span class="grow"><b>${l.mg} mg</b>${trigsOf(l).length ? ` <span class="muted small">· ${esc(trigsOf(l).join(', '))}</span>` : ''}</span>${l.est ? '<span class="tag">est.</span>' : ''}${l.lapse ? '<span class="tag common">slip</span>' : ''}${l.early ? `<span class="tag">${l.early}m early</span>` : ''}<span class="faint">›</span></li>`;
 }
 
 function withdrawalCard(q) {
@@ -1184,8 +1195,7 @@ function viewInsights() {
   const days = Math.max(1, done.length);
   const mgDay = sum(done.map((d) => d.mg)) / days;
   const pDay = sum(done.map((d) => d.n)) / days;
-  const trig = {};
-  logs.forEach((l) => { if (l.trigger) trig[l.trigger] = (trig[l.trigger] || 0) + 1; });
+  const trig = countTriggers(logs);
   const trigE = Object.entries(trig).sort((a, b) => b[1] - a[1]).slice(0, 6);
   const str = {};
   logs.forEach((l) => { str[l.mg + ' mg'] = (str[l.mg + ' mg'] || 0) + 1; });
@@ -1627,7 +1637,7 @@ function doctorSummary() {
   S.logs.forEach((l) => { str[l.mg] = (str[l.mg] || 0) + 1; });
   lines.push(`  Strengths: ${Object.entries(str).sort((a, b2) => a[0] - b2[0]).map(([k, v]) => `${k} mg ×${v}`).join(', ')}`);
   const tr = {};
-  S.logs.forEach((l) => { if (l.trigger) tr[l.trigger] = (tr[l.trigger] || 0) + 1; });
+  Object.assign(tr, countTriggers(S.logs));
   const te = Object.entries(tr).sort((a, b2) => b2[1] - a[1]).slice(0, 5);
   if (te.length) lines.push(`  Top triggers: ${te.map(([k, v]) => `${k} (${v})`).join(', ')}`);
   for (const tg in b.byTag) if (b.byTag[tg].n >= 2) lines.push(`  ${DAY_TAGS[tg].label} days: ${round1(b.byTag[tg].mg)} mg/day (${b.byTag[tg].n} days)`);
@@ -1656,7 +1666,7 @@ function doctorCSV() {
   [...S.logs].sort((a, b) => a.t - b.t).forEach((l) => {
     const d = wall(l.t, l.o);
     const k = logKey(l);
-    rows.push([`${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`, `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`, k, dayInfo(k).type, l.mg, l.trigger || '', l.early || '', l.lapse ? 'yes' : '']);
+    rows.push([`${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`, `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`, k, dayInfo(k).type, l.mg, trigsOf(l).join('; '), l.early || '', l.lapse ? 'yes' : '']);
   });
   return rows.map((r) => r.map((c) => /[",\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c).join(',')).join('\n');
 }
